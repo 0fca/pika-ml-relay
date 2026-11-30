@@ -38,7 +38,6 @@ static void on_memory_header_present(http_s *h)
 {
   FIOBJ headers = h->headers;
   FIOBJ r = http_req2str(h);
-  log_debug("MEM-REQ: %s", fiobj_obj2cstr(r).data);
   FIOBJ mem_hdr_key = fiobj_str_new("x-memory", 8);
   int is_present = fiobj_hash_haskey(headers, mem_hdr_key);
   log_debug("MEM-HDR: %d", is_present);
@@ -77,14 +76,12 @@ static void on_memory_header_present(http_s *h)
       fp = fopen(fname, "w");
       fprintf(fp, "%s", msg);
       fclose(fp);
-      log_debug("Mem Params: %s", memory_params);
       // Memory script shall be deployed not as a tool, but with a server itself or configured through .json
       char* memory_result = malloc(MEMRES_L);
       memset(memory_result, 0, MEMRES_L);
       fio_trylock(&memory_execution_lock);
       execute_tool(&memory_result, "python", "tools/memory.py", memory_params, memory_execution_lock);
       await_for_lock(&memory_execution_lock);
-      log_debug("MEM_RES: %s", memory_result);
       FIOBJ memory_message = fiobj_hash_new();
       FIOBJ memory_message_obj = fiobj_str_new(memory_result, strlen(memory_result));
       FIOBJ role_key_s = fiobj_str_new("role", 4);
@@ -102,7 +99,6 @@ static void on_memory_header_present(http_s *h)
         rhmem = (char*)create_shared_memory(rhsize);
       }
       memset(rhmem, 0, rhsize);
-      log_debug("RH: %s", req_handle);
       strncpy(rhmem, req_handle, rhsize);
       fiobj_free(query_cp);
       fiobj_free(memory_message_obj);
@@ -148,18 +144,22 @@ static void on_chat_message(http_s *h) {
     memset(request_body, 0, rhsize);
     if(rhmem == NULL){
       fio_str_info_s rb = fiobj_obj2cstr(json);
-      strncpy(request_body, rb.data, rb.len);
+      if (rb.len >= rhsize) {
+        free(request_body);
+        fiobj_free(query_cp);
+        http_send_error(h, 413);
+        return;
+      }
+      memcpy(request_body, rb.data, rb.len);
     } 
     else 
     {
       strncpy(request_body, rhmem, rhsize);
-      log_debug("HND: %s %s", request_body, (char*)rhmem);
       erase_shmem(rhsize);
     }
     FIOBJ key = fiobj_str_new(sess_id_raw, strlen(sess_id_raw));
     http_sse_s* hssi = (http_sse_s*)fiobj_ptr_unwrap(fiobj_hash_get(hssi_s, key));
     log_debug("HSSI handles count: %d", fiobj_hash_count(hssi_s));
-    log_debug("RB to pass: %s", request_body);
     pass_chat_message(sess_id_raw, request_body, &response, hssi, h);
     if(strcmp(response, "no_id") == 0)
     {
