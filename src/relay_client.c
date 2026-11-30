@@ -16,7 +16,7 @@ typedef struct {
     volatile intptr_t fd;
 } relay_context_t;
 
-fio_lock_i lock, redis_lock, dwn_lock, tool_call_lock;
+fio_lock_i lock, redis_lock, dwn_lock;
 
 void is_tool_header_present(http_s *h, char **toolname)
 {
@@ -247,7 +247,6 @@ static bool handle_tool_calls_from_response(const char *response_data, size_t re
         fiobj_free(tool_calls_key);
         return false;
     }
-    fio_trylock(&tool_call_lock);
     for (size_t i = 0; i < fiobj_ary_count(fcalls); i++)
     {
         FIOBJ fcall = fiobj_ary_index(fcalls, i);
@@ -285,32 +284,20 @@ static bool handle_tool_calls_from_response(const char *response_data, size_t re
             char *curr_tool_name = fiobj_obj2cstr(fiobj_hash_get(cmd, fnamekey)).data;
             if (strcmp(curr_tool_name, fiobj_obj2cstr(fname).data) == 0)
             {
-                char *params = malloc(16384);
-                memset(params, 0, 16384);
-                parse_arguments_hash(args, params);
-                // Check requires_authorization flag on the tool
+                char *output = calloc(16384, 1);
                 FIOBJ req_auth_key = fiobj_str_new("requires_authorization", 22);
-                FIOBJ req_auth_val = fiobj_hash_get(cmd, req_auth_key);
-                if (req_auth_val != FIOBJ_INVALID && fiobj_true() == req_auth_val && ctx->user_token != NULL)
-                {
-                    log_debug("TOOL-REQ-AUTH: appending options for %s", curr_tool_name);
-                    char options_param[8192];
-                    if (ctx->bucket_id != NULL) {
-                        snprintf(options_param, sizeof(options_param), "'{\"user_token\":\"%s\",\"bucket_id\":\"%s\"}'" , ctx->user_token, ctx->bucket_id);
-                    } else {
-                        snprintf(options_param, sizeof(options_param), "'{\"user_token\":\"%s\"}'" , ctx->user_token);
-                    }
-                    strcat(params, options_param);
-                    strcat(params, " ");
-                }
+                bool requires_auth = fiobj_hash_get(cmd, req_auth_key) == fiobj_true();
                 fiobj_free(req_auth_key);
-                log_debug("%s : %s", curr_tool_name, fiobj_obj2cstr(fname).data);
-                char *output = malloc(16384);
-                memset(output, 0, 16384);
-                execute_tool(&output, tool_engine_str, curr_tool_name, params, &tool_call_lock);
-                await_for_lock(&tool_call_lock);
-                fio_str_info_s await_tool_call = fiobj_obj2cstr(fiobj_str_new("await tool call", 15));
-                http_sse_write(ctx->hssi, .id = {.data = ctx->hssi->udata, .len = strlen(ctx->hssi->udata)}, .data = await_tool_call, .event = {.data = "ctlmessage", .len = 10});
+                const char *notice = "await tool call";
+                http_sse_write(ctx->hssi, .data = {.data = (char *)notice, .len = strlen(notice)}, .event = {.data = CTL_MSG, .len = strlen(CTL_MSG)});
+                if (!output || !execute_model_tool(tool_engine_str, curr_tool_name, args,
+                        ctx->user_token, ctx->bucket_id, requires_auth, output, 16384))
+                {
+                    free(output);
+                    const char *failure = "Tool execution failed";
+                    http_sse_write(ctx->hssi, .data = {.data = (char *)failure, .len = strlen(failure)}, .event = {.data = CTL_MSG, .len = strlen(CTL_MSG)});
+                    break;
+                }
                 FIOBJ container = fiobj_hash_new();
                 fiobj_hash_set(container, fiobj_str_new("hssi", 4), fiobj_ptr_wrap(ctx->hssi));
                 fiobj_hash_set(container, fiobj_str_new("tool_name", 9), fiobj_str_new(curr_tool_name, strlen(curr_tool_name)));
@@ -323,7 +310,6 @@ static bool handle_tool_calls_from_response(const char *response_data, size_t re
                 http_connect(OLLAMA_CHAT_ENDPOINT, NULL, .on_response = on_tool_call, .udata = contain_ptr);
                 log_debug("%s", "RELAY-OK");
                 free(output);
-                free(params);
                 break;
             }
         }
@@ -694,12 +680,13 @@ char* extract_auth_header(http_s *h) {
         return NULL;
     }
     
-    char *result = malloc(auth_str.len);
+    char *result = malloc(auth_str.len + 1);
     if (result == NULL) {
         log_error("MEM-ALLOC-FAIL for Authorization header");
         return NULL;
     }
     memcpy(result, auth_str.data, auth_str.len);
+    result[auth_str.len] = '\0';
     fiobj_free(auth_key);
     return result;
 }

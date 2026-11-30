@@ -66,9 +66,6 @@ static void on_memory_header_present(http_s *h)
       char* sessid = fiobj_obj2cstr(query_cp).data;
       sessid = read_string_since(sessid, "=");
       extract_model(&model, b.data);
-      size_t alloc_size = strlen(msg) + strlen(model) + strlen(sessid);
-      char* memory_params = malloc(alloc_size);
-      sprintf(memory_params, "%s %s", model, sessid);
       FILE *fp;
       char* fname = malloc(strlen(sessid)+14); // + 14 because we add _message suffix to it
       sprintf(fname, "tools/%s_message", sessid);
@@ -108,7 +105,6 @@ static void on_memory_header_present(http_s *h)
       fiobj_free(r);
       fiobj_free(mem_hdr_key);
       free(fname);
-      free(memory_params);
     }
   }
 }

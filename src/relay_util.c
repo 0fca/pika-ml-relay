@@ -256,8 +256,9 @@ void execute_download(char* full_url, char *name, char* token)
             size_t token_len = strlen(token) + 15; // "Authorization: Bearer " + token
             char* auth_header = malloc(token_len);
             sprintf(auth_header, "Authorization: %s", token);
-            log_debug("Auth Header: %s", auth_header);
+
             headers = curl_slist_append(headers, auth_header);
+            free(auth_header);
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         }
 

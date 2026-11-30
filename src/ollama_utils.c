@@ -165,11 +165,14 @@ void apnd_toolsec2req(FIOBJ container, char** req_handle, char* toolname, char* 
                 log_debug("REQ-PREP: %s, %s", url, engine);
                 download_tool(url, name, token);
                 FIOBJ parsed_params_json = FIOBJ_INVALID;
-                if(strcmp(params_json_str, "") == 0 || params_json_str == NULL)
+                if(params_json_str == NULL || strcmp(params_json_str, "") == 0)
                 {
-                    *params_json_str = "{}";
+                    free(params_json_str);
+                    params_json_str = strdup("{}");
                 } 
+                if (!params_json_str) { free(tool_sec); fiobj_free(cmd); continue; }
                 fiobj_json2obj(&parsed_params_json, params_json_str, strlen(params_json_str));
+                free(params_json_str);
                 char* params_str = fiobj_obj2cstr(fiobj_obj2json(parsed_params_json, 0)).data;
                 memset(tool_sec, 0, TOOL_SEC_L);
                 snprintf(tool_sec, TOOL_SEC_L, TOOLSEC_TEMPLATE, name, description, params_str);
