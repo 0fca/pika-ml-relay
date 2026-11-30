@@ -74,10 +74,10 @@ void push_on_top_curr_req_messages(FIOBJ message, char** req_handle)
     fiobj_json2obj(&ollama_req, *req_handle, strlen(*req_handle));  
     FIOBJ message_arr = fiobj_dup(fiobj_hash_get(ollama_req, messagekey)); 
     FIOBJ tmp_message_arr = fiobj_ary_new2(fiobj_ary_count(message_arr) + 1);
-    fiobj_ary_push(tmp_message_arr, message);
+    fiobj_ary_push(tmp_message_arr, fiobj_dup(message));
     for(size_t i = 0; i < fiobj_ary_count(message_arr); i++)
     {
-        fiobj_ary_push(tmp_message_arr, fiobj_ary_entry(message_arr, i));
+        fiobj_ary_push(tmp_message_arr, fiobj_dup(fiobj_ary_entry(message_arr, i)));
     }
     fiobj_hash_set(ollama_req, messagekey, tmp_message_arr);
     fiobj_free(messagekey);
@@ -126,7 +126,7 @@ void apnd_syssec2req(FIOBJ container, char** req_handle)
     fio_free(model);
     fiobj_free(syspromptskey);
     fiobj_free(model_obj);
-    fiobj_free(prompts);
+    // prompts is borrowed from container.
 }
 
 void apnd_toolsec2req(FIOBJ container, char** req_handle, char* toolname, char* token)

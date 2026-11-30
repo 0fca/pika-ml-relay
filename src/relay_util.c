@@ -189,57 +189,6 @@ size_t write_curl_callback(void* ptr, size_t size, size_t nmemb, FILE* fp)
     return written;
 }
 
-int iterate_over_args(FIOBJ o, void* parsed)
-{
-    char* param = NULL;
-    FIOBJ json_str = FIOBJ_INVALID;
-    if (fiobj_type_is(o, FIOBJ_T_STRING) == 1)
-    {
-        param = fiobj_obj2cstr(o).data;
-    }
-    else if (fiobj_type_is(o, FIOBJ_T_NUMBER) == 1 ||
-             fiobj_type_is(o, FIOBJ_T_FLOAT) == 1 ||
-             o == fiobj_true() || o == fiobj_false() || o == fiobj_null())
-    {
-        param = fiobj_obj2cstr(o).data;
-    }
-    else
-    {
-        // Hash, Array, or other complex type — serialize to JSON
-        json_str = fiobj_obj2json(o, 0);
-        if (json_str != FIOBJ_INVALID)
-        {
-            param = fiobj_obj2cstr(json_str).data;
-        }
-    }
-
-    if (!param)
-    {
-        log_error("iterate_over_args: could not convert argument to string");
-        if (json_str != FIOBJ_INVALID) fiobj_free(json_str);
-        return 0;
-    }
-
-    char* enclosed_param = malloc(strlen(param) + 3);
-    sprintf(enclosed_param, "'%s'", param);
-    strcat(parsed, enclosed_param);
-    strcat(parsed, " ");
-    free(enclosed_param);
-    if (json_str != FIOBJ_INVALID) fiobj_free(json_str);
-    return 0;
-}
-
-void parse_arguments_hash(FIOBJ arguments, char* parsed)
-{
-    if(fiobj_type_is(arguments, FIOBJ_T_HASH) == 0)
-    {
-        return;
-    }
-    size_t ret = fiobj_each1(arguments, (size_t)0, iterate_over_args, parsed);
-    log_debug("Parsed Params From Function: %s", parsed);
-}
-
-
 void execute_download(char* full_url, char *name, char* token)
 {
     log_debug("DWN: %s", full_url);

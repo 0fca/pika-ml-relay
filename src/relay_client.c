@@ -62,7 +62,6 @@ void *parse_chunked_response(void *arg)
     relay_context_t *ctx = (relay_context_t *)arg;
     char *ptid = malloc(16);
     sprintf(ptid, "%s", "chunked_handler");
-    ssize_t safe_gauge = 0;
     char *buffer = calloc(CHUNK_BUFFER_SIZE, 1);
     if (!buffer) {
         log_error("Failed to allocate chunk buffer");
@@ -79,17 +78,16 @@ void *parse_chunked_response(void *arg)
             memcpy(buffcpy, buffer, len);
             buffcpy[len] = '\0';
             char *buffcpy_orig = buffcpy;
-            safe_gauge = len;
             if (ctx->hssi != NULL)
             {
                 char *read = NULL;
                 while ((read = read_until_delim(&buffcpy, '{', '\r')) != NULL)
                 {
 
-                    if (!ctx->rag_request && 1 == contains_substring(read, "\"tool_calls\""))
+                    if (!ctx->rag_request && contains_substring(read, "\"tool_calls\"") &&
+                        handle_tool_calls_from_response(read, strlen(read), ctx))
                     {
                         log_debug("HTTP-RELAY::STREAM::TOOL_CALLS detected");
-                        handle_tool_calls_from_response(read, strlen(read), ctx);
                         log_debug("HTTP-RELAY::STREAM::HALT (tool call handled)");
                         free(read);
                         free(buffcpy_orig);
@@ -99,7 +97,7 @@ void *parse_chunked_response(void *arg)
                     http_sse_write(ctx->hssi, .id = {.data = ctx->hssi->udata, .len = strlen(ctx->hssi->udata)}, .data = {.data = read, .len = strlen(read)}, .event = {.data = "usermessage-chk", .len = 15});
                     free(read);
                 }
-                log_debug("HTTP-RELAY::STREAM::HALT");
+
             }
             free(buffcpy_orig);
             memset(buffer, 0, CHUNK_BUFFER_SIZE);
@@ -109,7 +107,7 @@ void *parse_chunked_response(void *arg)
             log_debug("HTTP-RELAY::STREAM::CONNECTION_CLOSED");
             break;
         }
-        else if (safe_gauge == 0)
+        else
         {
             usleep(1000);
         }
@@ -118,206 +116,225 @@ void *parse_chunked_response(void *arg)
     return ptid;
 }
 
-static void on_tool_call(http_s *h)
+/* Borrowed value; the temporary lookup key is released immediately. */
+static FIOBJ field(FIOBJ obj, const char *name)
 {
-    relay_context_t *ctx = ctx_from_udata(h);
-    if (h->status_str == FIOBJ_INVALID)
-    {
-        FIOBJ container = *((FIOBJ *)h->udata);
-        FIOBJ content = fiobj_str_new("content", 7);
-        FIOBJ name = fiobj_str_new("tool_name", 9);
-        FIOBJ fcall_key = fiobj_str_new("fcall", 4);
-        FIOBJ fcall = fiobj_hash_get(container, fcall_key);
-        fio_str_info_s content_info = fiobj_obj2cstr(fiobj_hash_get(container, content));
-        fio_str_info_s name_info = fiobj_obj2cstr(fiobj_hash_get(container, name));
-        FIOBJ opt_temp = fiobj_num_new((intptr_t)0);
-        bool opts_set = set_llm_req_opt("temperature", opt_temp, &ctx->req_handle);
-        if (opts_set == true)
-        {
-            log_debug("Opts set");
-        }
-        else
-        {
-            log_debug("Opts not set");
-        }
-        FIOBJ valid_tmp = FIOBJ_INVALID;
-        size_t consumed = fiobj_json2obj(&valid_tmp, content_info.data, content_info.len);
-        // If there is more than 0 consumed bytes, it means that this is a valid JSON so, just pass it over.
-        if (consumed > 0)
-        {
-            log_debug("Passing over the tool response as datamessage");
-            http_sse_write(ctx->hssi, .id = {.data = ctx->hssi->udata, .len = strlen(ctx->hssi->udata)}, .data = content_info, .event = {.data = DATA_MSG, .len = strlen(DATA_MSG)});
-            fiobj_free(content);
-            fiobj_free(name);
-            fiobj_free(fcall_key);
-            return;
-        }
-        // Build tool response JSON safely using FIOBJ to handle escaping
-        FIOBJ toolssec = fiobj_hash_new();
-        fiobj_hash_set(toolssec, fiobj_str_new("role", 4), fiobj_str_new("tool", 4));
-        fiobj_hash_set(toolssec, fiobj_str_new("name", 4), fiobj_str_new(name_info.data, name_info.len));
-        fiobj_hash_set(toolssec, fiobj_str_new("content", 7), fiobj_str_new(content_info.data, content_info.len));
-        update_curr_req_handle_messages(fcall, &ctx->req_handle);
-        update_curr_req_handle_messages(toolssec, &ctx->req_handle);
-        h->method = fiobj_str_new("POST", 4);
-        http_send_body(h, ctx->req_handle, strlen(ctx->req_handle));
-        fiobj_free(content);
-        fiobj_free(name);
-        fiobj_free(fcall_key);
-        return;
-    }
-    FIOBJ ollama_res = h->body;
-    fio_str_info_s ollama_res_s = fiobj_obj2cstr(ollama_res);
-    FIOBJ resp_parsed = FIOBJ_INVALID;
-    fiobj_json2obj(&resp_parsed, ollama_res_s.data, ollama_res_s.len);
-    FIOBJ errkey = fiobj_str_new("error", 5);
-
-    if (fiobj_type_is(resp_parsed, FIOBJ_T_HASH) == 1 && fiobj_hash_haskey(resp_parsed, errkey) == 1)
-    {
-        FIOBJ errpayload = fiobj_hash_get(resp_parsed, errkey);
-        http_sse_write(ctx->hssi, .id = {.data = ctx->hssi->udata, .len = strlen(ctx->hssi->udata)}, .data = fiobj_obj2cstr(errpayload), .event = {.data = CTL_MSG, .len = strlen(CTL_MSG)});
-        return;
-    }
-    FIOBJ message = fiobj_hash_get(resp_parsed, fiobj_str_new("message", 7));
-    FIOBJ content = fiobj_hash_get(message, fiobj_str_new("content", 7));
-    fio_str_info_s content_s = fiobj_obj2cstr(content);
-    if (content_s.len == 0)
-    {
-        FIOBJ ctlmessage_empty_resp = fiobj_str_new("EMPTY RESP", 10);
-        http_sse_write(ctx->hssi, .id = {.data = ctx->hssi->udata, .len = strlen(ctx->hssi->udata)}, .data = fiobj_obj2cstr(ctlmessage_empty_resp), .event = {.data = CTL_MSG, .len = strlen(CTL_MSG)});
-        fiobj_free(ctlmessage_empty_resp);
-        fiobj_free(resp_parsed);
-        return;
-    }
-    if (ollama_res_s.len > 0)
-    {
-        FIOBJ test_holder = FIOBJ_INVALID;
-        size_t consumed = fiobj_json2obj(&test_holder, content_s.data, content_s.len);
-        // 0 bytes consumed, that means that whatever LLM returned is not a JSON, just pass it over
-        if (consumed == 0)
-        {
-            http_sse_write(ctx->hssi, .id = {.data = ctx->hssi->udata, .len = strlen(ctx->hssi->udata)}, .data = ollama_res_s, .event = {.data = "usermessage", .len = 11});
-        }
-        // Handle JSON response?
-    }
+    if (fiobj_type_is(obj, FIOBJ_T_HASH) != 1) return FIOBJ_INVALID;
+    FIOBJ key = fiobj_str_new(name, strlen(name));
+    FIOBJ value = fiobj_hash_get(obj, key);
+    fiobj_free(key);
+    return value;
 }
 
-/**
- * Checks the LLM response for tool_calls and executes them if found.
- * Forces stream:false on req_handle for the follow-up request to Ollama.
- *
- * @return true if tool_calls were present and handled, false otherwise.
- */
+static void put_field(FIOBJ obj, const char *name, FIOBJ value)
+{
+    FIOBJ key = fiobj_str_new(name, strlen(name));
+    fiobj_hash_set(obj, key, value);
+    fiobj_free(key);
+}
+
+static const char *string_field(FIOBJ obj, const char *name)
+{
+    FIOBJ value = field(obj, name);
+    return fiobj_type_is(value, FIOBJ_T_STRING) == 1 ? fiobj_obj2cstr(value).data : NULL;
+}
+
+static bool parse_full_json(const char *data, size_t length, FIOBJ *out)
+{
+    size_t consumed = fiobj_json2obj(out, data, length);
+    if (*out == FIOBJ_INVALID || !consumed || consumed > length) return false;
+    while (consumed < length && strchr(" \r\n\t", data[consumed]) && data[consumed]) consumed++;
+    return consumed == length;
+}
+
+static int emit_tool_event(relay_context_t *ctx, const char *type, const char *data, size_t length)
+{
+    return http_sse_write(ctx->hssi, .event = {.data = (char *)type, .len = strlen(type)},
+                          .data = {.data = (char *)data, .len = length});
+}
+
+static void tool_error(relay_context_t *ctx, const char *message)
+{
+    emit_tool_event(ctx, CTL_MSG, message, strlen(message));
+    log_warn("Tool orchestration failed.");
+}
+
+/* Only tools actually advertised to the model for this invocation may run. */
+static FIOBJ resolve_tool(FIOBJ request, FIOBJ session, const char *name)
+{
+    FIOBJ advertised = field(request, "tools");
+    FIOBJ registered = field(session, "cmds");
+    if (!name || !*name || fiobj_type_is(advertised, FIOBJ_T_ARRAY) != 1 ||
+        fiobj_type_is(registered, FIOBJ_T_ARRAY) != 1) return FIOBJ_INVALID;
+    bool allowed = false;
+    for (size_t i = 0; i < fiobj_ary_count(advertised); i++) {
+        const char *candidate = string_field(field(fiobj_ary_index(advertised, i), "function"), "name");
+        if (candidate && strcmp(candidate, name) == 0) { allowed = true; break; }
+    }
+    if (!allowed) return FIOBJ_INVALID;
+    for (size_t i = 0; i < fiobj_ary_count(registered); i++) {
+        FIOBJ tool = fiobj_ary_index(registered, i);
+        const char *candidate = string_field(tool, "name");
+        if (candidate && strcmp(candidate, name) == 0) return tool;
+    }
+    return FIOBJ_INVALID;
+}
+
+#define MAX_TOOL_CALLS 8
+#define TOOL_FOLLOWUP_LIMIT (1024U * 1024U)
+
+typedef struct {
+    char *data;
+    size_t used;
+} followup_buffer_t;
+
+static size_t collect_followup(char *ptr, size_t size, size_t nmemb, void *udata)
+{
+    followup_buffer_t *b = udata;
+    if (size && nmemb > (TOOL_FOLLOWUP_LIMIT - b->used) / size) return 0;
+    size_t n = size * nmemb;
+    memcpy(b->data + b->used, ptr, n);
+    b->used += n;
+    b->data[b->used] = '\0';
+    return n;
+}
+
+static int followup_progress(void *udata, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d)
+{
+    (void)a; (void)b; (void)c; (void)d;
+    return http_sse2uuid((http_sse_s *)udata) == -1;
+}
+
+/* One follow-up for the entire batch, never mutate ctx->req_handle.
+ * Preserve the legacy text/user-message and JSON/data-message contract. */
+static bool send_tool_followup(relay_context_t *ctx, FIOBJ request)
+{
+    put_field(request, "stream", fiobj_false());
+    FIOBJ options = field(request, "options");
+    if (fiobj_type_is(options, FIOBJ_T_HASH) != 1) {
+        put_field(request, "options", fiobj_hash_new());
+        options = field(request, "options");
+    }
+    put_field(options, "temperature", fiobj_num_new(0));
+    /* Further calls require an explicit future bounded multi-round workflow. */
+    FIOBJ tools_key = fiobj_str_new("tools", 5);
+    fiobj_hash_delete(request, tools_key);
+    fiobj_free(tools_key);
+    FIOBJ body = fiobj_obj2json(request, 0);
+    fio_str_info_s payload = fiobj_obj2cstr(body);
+    followup_buffer_t b = {.data = malloc(TOOL_FOLLOWUP_LIMIT + 1)};
+    CURL *curl = curl_easy_init();
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    bool ok = false;
+    if (curl && b.data && headers && payload.data) {
+        curl_easy_setopt(curl, CURLOPT_URL, OLLAMA_CHAT_ENDPOINT);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.data);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)payload.len);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_followup);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &b);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 180L);
+        curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, followup_progress);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, ctx->hssi);
+        long status = 0;
+        CURLcode code = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        FIOBJ parsed = FIOBJ_INVALID;
+        if (code == CURLE_OK && status == 200 && parse_full_json(b.data, b.used, &parsed) &&
+            field(parsed, "error") == FIOBJ_INVALID) {
+            const char *content = string_field(field(parsed, "message"), "content");
+            if (content && *content)
+                ok = emit_tool_event(ctx, USR_MSG, b.data, b.used) == 0;
+            else {
+                tool_error(ctx, "EMPTY RESP");
+                ok = true; /* Error already emitted. */
+            }
+        }
+        fiobj_free(parsed);
+    }
+    if (curl) curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
+    free(b.data);
+    fiobj_free(body);
+    return ok;
+}
+
 static bool handle_tool_calls_from_response(const char *response_data, size_t response_len, relay_context_t *ctx)
 {
     if (ctx->rag_request) return false;
-    FIOBJ ollama_response_obj = FIOBJ_INVALID;
-    fiobj_json2obj(&ollama_response_obj, response_data, response_len);
-
-    if (fiobj_type_is(ollama_response_obj, FIOBJ_T_HASH) != 1)
-    {
-        fiobj_free(ollama_response_obj);
+    FIOBJ response = FIOBJ_INVALID;
+    if (!parse_full_json(response_data, response_len, &response)) {
+        fiobj_free(response);
         return false;
     }
-
-    FIOBJ message_key = fiobj_str_new("message", 7);
-    FIOBJ tool_calls_key = fiobj_str_new("tool_calls", 10);
-
-    FIOBJ message = fiobj_hash_get(ollama_response_obj, message_key);
-    if (fiobj_type_is(message, FIOBJ_T_HASH) != 1 || fiobj_hash_haskey(message, tool_calls_key) != 1)
-    {
-        fiobj_free(message_key);
-        fiobj_free(tool_calls_key);
+    FIOBJ message = field(response, "message");
+    FIOBJ calls = field(message, "tool_calls");
+    if (fiobj_type_is(calls, FIOBJ_T_ARRAY) != 1 || fiobj_ary_count(calls) == 0) {
+        fiobj_free(response);
         return false;
     }
-
-    // Force stream:false for the tool result follow-up to Ollama
-    FIOBJ req_obj = FIOBJ_INVALID;
-    fiobj_json2obj(&req_obj, ctx->req_handle, strlen(ctx->req_handle));
-    FIOBJ stream_key = fiobj_str_new("stream", 6);
-    fiobj_hash_set(req_obj, stream_key, fiobj_false());
-    FIOBJ req_json = fiobj_obj2json(req_obj, 0);
-    ctx->req_handle = fiobj_obj2cstr(req_json).data;
-
-    FIOBJ fcalls = fiobj_hash_get(message, tool_calls_key);
-    if (fcalls == FIOBJ_INVALID || fiobj_type_is(fcalls, FIOBJ_T_ARRAY) != 1)
-    {
-        log_error("TOOL_CALLS: invalid or missing tool_calls array");
-        fiobj_free(message_key);
-        fiobj_free(tool_calls_key);
-        return false;
+    FIOBJ request = FIOBJ_INVALID;
+    if (!parse_full_json(ctx->req_handle, strlen(ctx->req_handle), &request) ||
+        fiobj_ary_count(calls) > MAX_TOOL_CALLS ||
+        fiobj_type_is(field(request, "messages"), FIOBJ_T_ARRAY) != 1) {
+        tool_error(ctx, "Invalid or excessive tool calls");
+        goto cleanup;
     }
-    for (size_t i = 0; i < fiobj_ary_count(fcalls); i++)
-    {
-        FIOBJ fcall = fiobj_ary_index(fcalls, i);
-        FIOBJ fkey = fiobj_str_new("function", 8);
-        FIOBJ argkey = fiobj_str_new("arguments", 9);
-        FIOBJ func = fiobj_hash_get(fcall, fkey);
-        if (func == FIOBJ_INVALID || fiobj_type_is(func, FIOBJ_T_HASH) != 1)
-        {
-            log_error("TOOL_CALLS: invalid function object at index %zu", i);
-            fiobj_free(fkey);
-            fiobj_free(argkey);
-            continue;
+    /* Validate the entire batch before executing any external operation. */
+    for (size_t i = 0; i < fiobj_ary_count(calls); i++) {
+        FIOBJ function = field(fiobj_ary_index(calls, i), "function");
+        const char *name = string_field(function, "name");
+        FIOBJ tool = resolve_tool(request, ctx->session_container, name);
+        if (tool == FIOBJ_INVALID || !string_field(tool, "tool_engine") ||
+            fiobj_type_is(field(function, "arguments"), FIOBJ_T_HASH) != 1 ||
+            (field(tool, "requires_authorization") == fiobj_true() &&
+             (!ctx->user_token || !*ctx->user_token))) {
+            tool_error(ctx, "Unregistered, invalid or unauthorized tool call");
+            goto cleanup;
         }
-        FIOBJ fnamekey = fiobj_str_new("name", 4);
-        FIOBJ fname = fiobj_hash_get(func, fnamekey);
-        FIOBJ args = fiobj_hash_get(func, argkey);
-
-        FIOBJ cmds = fiobj_hash_get(ctx->session_container, fiobj_str_new("cmds", 4));
-
-        if (cmds == FIOBJ_INVALID)
-        {
-            log_error("No cmds key in session container");
-            http_sse_write(ctx->hssi, .id = {.data = ctx->hssi->udata, .len = strlen(ctx->hssi->udata)}, .data = fiobj_obj2cstr(fiobj_str_new("NO-CMDS", 7)), .event = {.data = USR_MSG, .len = strlen(USR_MSG)});
-            fiobj_free(fkey);
-            fiobj_free(fnamekey);
-            fiobj_free(message_key);
-            fiobj_free(tool_calls_key);
-            return true;
-        }
-        for (size_t j = 0; j < fiobj_ary_count(cmds); j++)
-        {
-            FIOBJ cmd = fiobj_ary_index(cmds, (int64_t)j);
-            FIOBJ tool_engine = fiobj_hash_get(cmd, fiobj_str_new("tool_engine", 11));
-            char *tool_engine_str = fiobj_obj2cstr(tool_engine).data;
-            char *curr_tool_name = fiobj_obj2cstr(fiobj_hash_get(cmd, fnamekey)).data;
-            if (strcmp(curr_tool_name, fiobj_obj2cstr(fname).data) == 0)
-            {
-                char *output = calloc(16384, 1);
-                FIOBJ req_auth_key = fiobj_str_new("requires_authorization", 22);
-                bool requires_auth = fiobj_hash_get(cmd, req_auth_key) == fiobj_true();
-                fiobj_free(req_auth_key);
-                const char *notice = "await tool call";
-                http_sse_write(ctx->hssi, .data = {.data = (char *)notice, .len = strlen(notice)}, .event = {.data = CTL_MSG, .len = strlen(CTL_MSG)});
-                if (!output || !execute_model_tool(tool_engine_str, curr_tool_name, args,
-                        ctx->user_token, ctx->bucket_id, requires_auth, output, 16384))
-                {
-                    free(output);
-                    const char *failure = "Tool execution failed";
-                    http_sse_write(ctx->hssi, .data = {.data = (char *)failure, .len = strlen(failure)}, .event = {.data = CTL_MSG, .len = strlen(CTL_MSG)});
-                    break;
-                }
-                FIOBJ container = fiobj_hash_new();
-                fiobj_hash_set(container, fiobj_str_new("hssi", 4), fiobj_ptr_wrap(ctx->hssi));
-                fiobj_hash_set(container, fiobj_str_new("tool_name", 9), fiobj_str_new(curr_tool_name, strlen(curr_tool_name)));
-                fiobj_hash_set(container, fiobj_str_new("content", 7), fiobj_str_new(output, strlen(output)));
-                fiobj_hash_set(container, fiobj_str_new("fcall", 4), message);
-                // Propagate per-request context to the tool-call follow-up
-                fiobj_hash_set(container, fiobj_str_new("ctx", 3), fiobj_ptr_wrap(ctx));
-                FIOBJ *contain_ptr = fio_malloc(sizeof(*contain_ptr));
-                *contain_ptr = container;
-                http_connect(OLLAMA_CHAT_ENDPOINT, NULL, .on_response = on_tool_call, .udata = contain_ptr);
-                log_debug("%s", "RELAY-OK");
-                free(output);
-                break;
-            }
-        }
-        fiobj_free(fkey);
-        fiobj_free(fnamekey);
     }
-    fiobj_free(message_key);
-    fiobj_free(tool_calls_key);
+
+    FIOBJ messages = field(request, "messages");
+    fiobj_ary_push(messages, fiobj_dup(message));
+    bool needs_followup = false;
+    for (size_t i = 0; i < fiobj_ary_count(calls); i++) {
+        FIOBJ function = field(fiobj_ary_index(calls, i), "function");
+        const char *name = string_field(function, "name");
+        FIOBJ tool = resolve_tool(request, ctx->session_container, name);
+        if (http_sse2uuid(ctx->hssi) == -1) goto cleanup;
+        emit_tool_event(ctx, CTL_MSG, "await tool call", 15);
+        char *output = calloc(16384, 1);
+        if (!output || !execute_model_tool(string_field(tool, "tool_engine"), name,
+                field(function, "arguments"), ctx->user_token, ctx->bucket_id,
+                field(tool, "requires_authorization") == fiobj_true(), output, 16384)) {
+            free(output);
+            tool_error(ctx, "Tool execution failed");
+            goto cleanup;
+        }
+        size_t length = strlen(output);
+        FIOBJ json = FIOBJ_INVALID;
+        bool structured = parse_full_json(output, length, &json);
+        fiobj_free(json);
+        if (structured) emit_tool_event(ctx, DATA_MSG, output, length);
+        else needs_followup = true;
+        FIOBJ result = fiobj_hash_new();
+        put_field(result, "role", fiobj_str_new("tool", 4));
+        put_field(result, "name", fiobj_str_new(name, strlen(name)));
+        put_field(result, "tool_name", fiobj_str_new(name, strlen(name)));
+        put_field(result, "content", fiobj_str_new(output, length));
+        fiobj_ary_push(messages, result);
+        free(output);
+    }
+    if (needs_followup && !send_tool_followup(ctx, request))
+        tool_error(ctx, "Tool follow-up inference failed");
+
+cleanup:
+    fiobj_free(request);
+    fiobj_free(response);
     return true;
 }
 
