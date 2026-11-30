@@ -213,7 +213,10 @@ static void on_sse_open(http_sse_s* sse) {
   int res = fiobj_hash_set(hssi_s, skey, val);
   if(res == -1){
     log_fatal("Moving sse object to shared hash failed.");
+    return;
   }
+  http_sse_write(sse, .event = {.data = "connection", .len = 10},
+                 .data = {.data = "ready", .len = 5});
 }
 
 static void on_sse_close(http_sse_s* sse){

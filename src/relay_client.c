@@ -3,6 +3,7 @@
 #include <sys/shm.h>
 #include <curl/curl.h>
 #include <curl/easy.h>
+#include <pthread.h>
 
 // Per-request context — replaces former static globals to support concurrent sessions.
 typedef struct {
@@ -408,8 +409,151 @@ static void on_cached_session_get(fio_pubsub_engine_s *e, FIOBJ reply, void *con
     fio_unlock(&redis_lock);
 }
 
+
+/* RAG has no tools or session memory. Let libcurl decode HTTP framing and
+ * accumulate complete NDJSON records across arbitrary network reads. */
+#define RAG_RECORD_LIMIT (1024U * 1024U)
+typedef struct {
+    http_sse_s *sse;
+    char *request;
+    char *line;
+    size_t used;
+    bool done;
+    bool failed;
+} rag_stream_t;
+
+static int rag_emit(rag_stream_t *stream, const char *event, const char *data, size_t len)
+{
+    return http_sse_write(stream->sse, .event = {.data = (char *)event, .len = strlen(event)},
+        .data = {.data = (char *)data, .len = len});
+}
+
+static bool rag_record(rag_stream_t *stream)
+{
+    while (stream->used && (stream->line[stream->used-1] == '\r' ||
+           stream->line[stream->used-1] == ' ' || stream->line[stream->used-1] == '\t'))
+        stream->used--;
+    if (!stream->used) return true;
+    stream->line[stream->used] = '\0';
+    FIOBJ obj = FIOBJ_INVALID;
+    size_t consumed = fiobj_json2obj(&obj, stream->line, stream->used);
+    if (consumed != stream->used || fiobj_type(obj) != FIOBJ_T_HASH) {
+        fiobj_free(obj);
+        return false;
+    }
+    FIOBJ error_key = fiobj_str_new("error", 5);
+    FIOBJ done_key = fiobj_str_new("done", 4);
+    FIOBJ message_key = fiobj_str_new("message", 7);
+    bool error = fiobj_hash_haskey(obj, error_key);
+    bool done = fiobj_hash_get(obj, done_key) == fiobj_true();
+    bool valid = fiobj_type(fiobj_hash_get(obj, message_key)) == FIOBJ_T_HASH;
+    fiobj_free(error_key); fiobj_free(done_key); fiobj_free(message_key);
+    fiobj_free(obj);
+    if (error || !valid) return false;
+    if (rag_emit(stream, "usermessage-chk", stream->line, stream->used) != 0)
+        return false;
+    stream->done = done;
+    stream->used = 0;
+    return true;
+}
+
+static size_t rag_write(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    rag_stream_t *stream = userdata;
+    size_t len = size * nmemb;
+    for (size_t i = 0; i < len; i++) {
+        if (stream->done) return len;
+        if (ptr[i] == '\n') {
+            if (!rag_record(stream)) { stream->failed = true; return 0; }
+            stream->used = 0;
+        } else {
+            if (stream->used >= RAG_RECORD_LIMIT) { stream->failed = true; return 0; }
+            stream->line[stream->used++] = ptr[i];
+        }
+    }
+    return len;
+}
+
+static int rag_progress(void *userdata, curl_off_t dltotal, curl_off_t dlnow,
+                        curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    rag_stream_t *stream = userdata;
+    return http_sse2uuid(stream->sse) == -1;
+}
+
+static void *rag_worker(void *arg)
+{
+    rag_stream_t *stream = arg;
+    CURL *curl = curl_easy_init();
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    stream->line = malloc(RAG_RECORD_LIMIT + 1);
+    CURLcode result = CURLE_FAILED_INIT;
+    long status = 0;
+    if (curl && headers && stream->line) {
+        curl_easy_setopt(curl, CURLOPT_URL, OLLAMA_CHAT_ENDPOINT);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, stream->request);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(stream->request));
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, rag_write);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, stream);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, rag_progress);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, stream);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 240L);
+        curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+        result = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        if (result == CURLE_OK && !stream->done && stream->used)
+            stream->failed = !rag_record(stream);
+    }
+    if (!stream->done || stream->failed || result != CURLE_OK || status != 200) {
+        log_warn("RAG Ollama stream incomplete: curl=%d HTTP=%ld done=%d", (int)result, status, stream->done);
+        const char *error = "Ollama inference failed or ended without a terminal record.";
+        if (!stream->done) rag_emit(stream, "errmessage", error, strlen(error));
+    } else {
+        log_info("RAG Ollama stream completed.");
+    }
+    if (curl) curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
+    free(stream->line);
+    free(stream->request);
+    http_sse_free(stream->sse);
+    free(stream);
+    return NULL;
+}
+
+static bool start_rag_stream(http_sse_s *sse, const char *request)
+{
+    rag_stream_t *stream = calloc(1, sizeof(*stream));
+    if (!stream) return false;
+    stream->request = strdup(request);
+    if (!stream->request) { free(stream); return false; }
+    stream->sse = http_sse_dup(sse);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, rag_worker, stream) != 0) {
+        http_sse_free(stream->sse);
+        free(stream->request);
+        free(stream);
+        return false;
+    }
+    pthread_detach(thread);
+    return true;
+}
+
 void pass_chat_message(char *sess_id, char *request, char **response, http_sse_s *hssi, http_s *h)
 {
+    *response = "no_id";
+    char *rag_mode = extract_header(h, "x-rag", 5);
+    bool is_rag = rag_mode && strcmp(rag_mode, "1") == 0;
+    free(rag_mode);
+    if (is_rag) {
+        if (!hssi || !start_rag_stream(hssi, request)) return;
+        *response = "{\"accepted\":true}";
+        return;
+    }
     log_debug("%d", strlen(request));
     relay_context_t *ctx = calloc(1, sizeof(relay_context_t));
     if (!ctx) {

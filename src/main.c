@@ -133,6 +133,11 @@ int main(int argc, char const *argv[])
 
   initialize_log();
 
+  if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    log_error("Failed to initialize libcurl");
+    return 1;
+  }
+
   initialize_redis();
 
   /* initialize HTTP service, see "http_service.h" */
