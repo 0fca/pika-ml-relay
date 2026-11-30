@@ -7,6 +7,7 @@
 // Per-request context — replaces former static globals to support concurrent sessions.
 typedef struct {
     char *req_handle;
+    bool rag_request;
     http_sse_s *hssi;
     char *user_token;
     char *bucket_id;
@@ -20,7 +21,6 @@ void is_tool_header_present(http_s *h, char **toolname)
 {
     FIOBJ headers = h->headers;
     FIOBJ r = http_req2str(h);
-    log_debug("TOOL-REQ: %s", fiobj_obj2cstr(r).data);
     FIOBJ tool_header_key = fiobj_str_new("x-tool", 6);
     int is_present = fiobj_hash_haskey(headers, tool_header_key);
     log_debug("TOOL-HDR: %d", is_present);
@@ -84,9 +84,8 @@ void *parse_chunked_response(void *arg)
                 char *read = NULL;
                 while ((read = read_until_delim(&buffcpy, '{', '\r')) != NULL)
                 {
-                    log_debug("HTTP-RELAY::STREAM::READ: %s", read);
 
-                    if (1 == contains_substring(read, "\"tool_calls\""))
+                    if (!ctx->rag_request && 1 == contains_substring(read, "\"tool_calls\""))
                     {
                         log_debug("HTTP-RELAY::STREAM::TOOL_CALLS detected");
                         handle_tool_calls_from_response(read, strlen(read), ctx);
@@ -131,9 +130,7 @@ static void on_tool_call(http_s *h)
         fio_str_info_s content_info = fiobj_obj2cstr(fiobj_hash_get(container, content));
         fio_str_info_s name_info = fiobj_obj2cstr(fiobj_hash_get(container, name));
         FIOBJ opt_temp = fiobj_num_new((intptr_t)0);
-        log_debug("REQ-TOOLS-CALL: %s", ctx->req_handle);
         bool opts_set = set_llm_req_opt("temperature", opt_temp, &ctx->req_handle);
-        log_debug("REQ-TOOLS-CALL-OPT-SET: %s", ctx->req_handle);
         if (opts_set == true)
         {
             log_debug("Opts set");
@@ -159,12 +156,9 @@ static void on_tool_call(http_s *h)
         fiobj_hash_set(toolssec, fiobj_str_new("role", 4), fiobj_str_new("tool", 4));
         fiobj_hash_set(toolssec, fiobj_str_new("name", 4), fiobj_str_new(name_info.data, name_info.len));
         fiobj_hash_set(toolssec, fiobj_str_new("content", 7), fiobj_str_new(content_info.data, content_info.len));
-        log_debug("TOOL-SEC: %s", fiobj_obj2cstr(fiobj_obj2json(toolssec, 0)).data);
         update_curr_req_handle_messages(fcall, &ctx->req_handle);
         update_curr_req_handle_messages(toolssec, &ctx->req_handle);
-        log_debug("URH: %s", ctx->req_handle);
         h->method = fiobj_str_new("POST", 4);
-        log_debug("FR: %s", ctx->req_handle);
         http_send_body(h, ctx->req_handle, strlen(ctx->req_handle));
         fiobj_free(content);
         fiobj_free(name);
@@ -173,7 +167,6 @@ static void on_tool_call(http_s *h)
     }
     FIOBJ ollama_res = h->body;
     fio_str_info_s ollama_res_s = fiobj_obj2cstr(ollama_res);
-    log_debug(ollama_res_s.data);
     FIOBJ resp_parsed = FIOBJ_INVALID;
     fiobj_json2obj(&resp_parsed, ollama_res_s.data, ollama_res_s.len);
     FIOBJ errkey = fiobj_str_new("error", 5);
@@ -216,6 +209,7 @@ static void on_tool_call(http_s *h)
  */
 static bool handle_tool_calls_from_response(const char *response_data, size_t response_len, relay_context_t *ctx)
 {
+    if (ctx->rag_request) return false;
     FIOBJ ollama_response_obj = FIOBJ_INVALID;
     fiobj_json2obj(&ollama_response_obj, response_data, response_len);
 
@@ -351,7 +345,6 @@ static void on_response(http_s *h)
         char* toolname = fiobj_ptr_unwrap(fiobj_hash_get(data_container, fiobj_str_new("tool_name", 9)));
         ctx->session_container = fiobj_dup(session_container);
         char* token = fiobj_ptr_unwrap(fiobj_hash_get(data_container, fiobj_str_new("token", 5)));
-        log_debug("TOKEN: %s", token);
         if (token != NULL) {
             ctx->user_token = strdup(token);
         }
@@ -366,7 +359,7 @@ static void on_response(http_s *h)
         memset(model, 0, MODEL_NAME_L);
         extract_model(&model, ctx->req_handle);
         log_debug("Model: %s", model);
-        if (toolname != NULL || supports_tools(model) == true)
+        if (!ctx->rag_request && (toolname != NULL || supports_tools(model) == true))
         {
             log_debug("%s supports tools (or tool explicitly requested: %s)", model, toolname);
             log_debug("TOOL-RQST: %s", toolname);
@@ -377,7 +370,6 @@ static void on_response(http_s *h)
         http_send_body(h, ctx->req_handle, strlen(ctx->req_handle));
         if (is_stream_request == NULL)
         {
-            log_debug("R: %s", ctx->req_handle);
             ctx->fd = http_hijack(h, NULL);
             fio_thread_new(&parse_chunked_response, ctx);
         }
@@ -388,7 +380,6 @@ static void on_response(http_s *h)
     log_debug("FD: %d", ctx->fd);
 
     fio_str_info_s ollama_res = fiobj_obj2cstr(h->body);
-    log_debug(ollama_res.data);
     if (ctx->hssi != NULL)
     {
         log_debug("%s", "ON-RESP :: HSSI ok, response received");
@@ -411,7 +402,6 @@ static void on_cached_session_get(fio_pubsub_engine_s *e, FIOBJ reply, void *con
     char *url_decode_dst = malloc(rsinfo.len);
     http_decode_url(url_decode_dst, rsinfo.data, rsinfo.len);
     replace_char(url_decode_dst, '+', ' ');
-    log_debug("CACHE-OUT: %s", url_decode_dst);
     fiobj_json2obj(container, url_decode_dst, strlen(url_decode_dst));
     free(url_decode_dst);
     fio_unlock(&redis_lock);
@@ -426,10 +416,12 @@ void pass_chat_message(char *sess_id, char *request, char **response, http_sse_s
         *response = "no_id";
         return;
     }
+    char *rag_header = extract_header(h, "x-rag", 5);
+    ctx->rag_request = rag_header != NULL && strcmp(rag_header, "1") == 0;
+    free(rag_header);
     ctx->req_handle = malloc(strlen(request) + 1);
     memset(ctx->req_handle, 0, strlen(request) + 1);
     strncpy(ctx->req_handle, request, strlen(request) + 1);
-    log_debug("REQ-HANDLE: %s", ctx->req_handle);
     size_t sesslen = strlen(sess_id);
     char *session_cache_id = malloc(sesslen + 16); // 16 for "_session_store" and null terminator
     sprintf(session_cache_id, "%s_%s", sess_id, "session_store");
@@ -473,7 +465,6 @@ void pass_chat_message(char *sess_id, char *request, char **response, http_sse_s
                    .event = {.data = "ctlmessage", .len = 10});
     FIOBJ on_resp_data = fiobj_hash_new();
     char* token = extract_auth_header(h);
-    log_debug("TOKEN: %s", token);
     char* bucket_id = extract_header(h, (char *)"x-bucket-id", (size_t)11);
     log_debug("BUCKET-ID: %s", bucket_id);
     fiobj_hash_set(on_resp_data, fiobj_str_new("session_container", 17), session_container);
@@ -539,7 +530,6 @@ char* extract_auth_header(http_s *h) {
     }
     log_debug("Extracting Authorization header...");
     FIOBJ r = http_req2str(h); // Ensure the request is parsed and headers are available.
-    log_debug("AUTH: %s", fiobj_obj2cstr(r).data);
     FIOBJ auth_key = fiobj_str_new("authorization", 13);
     if (!fiobj_hash_haskey(h->headers, auth_key)) {
         fiobj_free(auth_key);
@@ -562,7 +552,6 @@ char* extract_auth_header(http_s *h) {
         log_error("MEM-ALLOC-FAIL for Authorization header");
         return NULL;
     }
-    log_debug("Authorization header value: %.*s", (int)auth_str.len, auth_str.data);
     memcpy(result, auth_str.data, auth_str.len);
     fiobj_free(auth_key);
     return result;
