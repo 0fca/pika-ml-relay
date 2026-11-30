@@ -7,7 +7,6 @@ static FIOBJ paths = FIOBJ_INVALID;
 // should move to IPC mechanism
 volatile FIOBJ hssi_s = FIOBJ_INVALID;
 
-fio_lock_i memory_execution_lock;
 
 static char* rhmem = NULL;
 static size_t rhsize = 32768; // 32kB, should be enough for most of the cases
@@ -75,9 +74,9 @@ static void on_memory_header_present(http_s *h)
       // Memory script shall be deployed not as a tool, but with a server itself or configured through .json
       char* memory_result = malloc(MEMRES_L);
       memset(memory_result, 0, MEMRES_L);
-      fio_trylock(&memory_execution_lock);
-      execute_tool(&memory_result, "python", "tools/memory.py", memory_params, memory_execution_lock);
-      await_for_lock(&memory_execution_lock);
+      char *memory_args[] = {model, sessid, NULL};
+      if (!execute_tool_argv("python", "tools/memory.py", memory_args, memory_result, MEMRES_L))
+          log_warn("Memory tool execution failed.");
       FIOBJ memory_message = fiobj_hash_new();
       FIOBJ memory_message_obj = fiobj_str_new(memory_result, strlen(memory_result));
       FIOBJ role_key_s = fiobj_str_new("role", 4);
