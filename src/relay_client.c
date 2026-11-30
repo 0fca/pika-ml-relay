@@ -354,7 +354,8 @@ static void on_response(http_s *h)
         }
         log_debug("SESSION-CONT-KEY_COUNT: %d", fiobj_hash_count(ctx->session_container));
         ctx->hssi = (http_sse_s *)fiobj_ptr_unwrap(fiobj_hash_get(data_container, fiobj_str_new("hssi", 4)));
-        apnd_syssec2req(ctx->session_container, &ctx->req_handle);
+        if (fiobj_hash_count(ctx->session_container) > 0)
+            apnd_syssec2req(ctx->session_container, &ctx->req_handle);
         char *model = malloc(MODEL_NAME_L);
         memset(model, 0, MODEL_NAME_L);
         extract_model(&model, ctx->req_handle);
@@ -437,7 +438,7 @@ void pass_chat_message(char *sess_id, char *request, char **response, http_sse_s
     }
     log_debug("STORE-EXSTS: %d", store_exists);
     FIOBJ session_container = fiobj_hash_new();
-    if (false == store_exists)
+    if (!store_exists && !ctx->rag_request)
     {
         log_warn("FALLBACK: Reason=%s,sessid: %s", "Server fell back, no store exists for session", sess_id);
         http_sse_write(hssi, .id = {.data = sess_id, .len = strlen(sess_id)},
@@ -447,6 +448,7 @@ void pass_chat_message(char *sess_id, char *request, char **response, http_sse_s
         return;
     }
 
+    if (store_exists) {
     FIOBJ get_session_command = fiobj_ary_new();
     FIOBJ hget = fiobj_str_new(GET, GET_L);
     FIOBJ value_name = fiobj_str_new(session_cache_id, strlen(session_cache_id));
@@ -459,6 +461,7 @@ void pass_chat_message(char *sess_id, char *request, char **response, http_sse_s
 
     redis_engine_send(FIO_PUBSUB_DEFAULT, get_session_command, on_cached_session_get, &session_container);
     await_for_lock(&redis_lock);
+    }
 
     http_sse_write(hssi, .id = {.data = sess_id, .len = strlen(sess_id)},
                    .data = {.data = sess_id, .len = strlen(sess_id)},
