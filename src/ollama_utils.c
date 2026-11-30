@@ -27,7 +27,6 @@ bool set_llm_req_opt(char* optkey_s, FIOBJ value, char** req_handle)
 {
     if(req_handle == NULL || *req_handle == NULL)
     {
-        log_debug("req_handle is either NULL or undefined, couldnt set");
         return false;
     }
     FIOBJ req_handle_obj = FIOBJ_INVALID;
@@ -164,8 +163,6 @@ void apnd_toolsec2req(FIOBJ container, char** req_handle, char* toolname, char* 
                 char* params_json_str = strdup(fiobj_obj2cstr(fiobj_hash_get(cmd, params)).data);
 
                 log_debug("REQ-PREP: %s, %s", url, engine);
-                log_debug(params_json_str);
-                log_debug("Extracted auth: %s", token);
                 download_tool(url, name, token);
                 FIOBJ parsed_params_json = FIOBJ_INVALID;
                 if(strcmp(params_json_str, "") == 0 || params_json_str == NULL)
@@ -176,7 +173,6 @@ void apnd_toolsec2req(FIOBJ container, char** req_handle, char* toolname, char* 
                 char* params_str = fiobj_obj2cstr(fiobj_obj2json(parsed_params_json, 0)).data;
                 memset(tool_sec, 0, TOOL_SEC_L);
                 snprintf(tool_sec, TOOL_SEC_L, TOOLSEC_TEMPLATE, name, description, params_str);
-                log_debug(tool_sec);
                 FIOBJ tool_sec_obj = FIOBJ_INVALID;
                 fiobj_json2obj(&tool_sec_obj, strdup(tool_sec), strlen(tool_sec));
                 fiobj_ary_push(tool_ary, tool_sec_obj);
@@ -191,7 +187,6 @@ void apnd_toolsec2req(FIOBJ container, char** req_handle, char* toolname, char* 
         FIOBJ req_json_obj = fiobj_obj2json(req, 0);
         char *req_with_tools = fiobj_obj2cstr(req_json_obj).data;
         *req_handle = req_with_tools;
-        log_debug("REQ-TOOLS-ADD: %s", req_with_tools);
     }
     fiobj_free(cmdskey);
     fiobj_free(urlkey);
