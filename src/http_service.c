@@ -66,7 +66,6 @@ static void on_memory_header_present(http_s *h)
       char* sessid = fiobj_obj2cstr(query_cp).data;
       sessid = read_string_since(sessid, "=");
       extract_model(&model, b.data);
-      log_debug("%s, \"%s\", %s", model, msg, sessid);
       size_t alloc_size = strlen(msg) + strlen(model) + strlen(sessid);
       char* memory_params = malloc(alloc_size);
       sprintf(memory_params, "%s %s", model, sessid);
@@ -142,7 +141,12 @@ static void on_chat_message(http_s *h) {
     log_debug("%d", rhsize);
     char* request_body = malloc(rhsize);
     memset(request_body, 0, rhsize);
-    if(rhmem == NULL){
+    FIOBJ rag_key = fiobj_str_new("x-rag", 5);
+    FIOBJ rag_value = fiobj_hash_get(h->headers, rag_key);
+    bool rag = fiobj_type_is(rag_value, FIOBJ_T_STRING) == 1 &&
+        strcmp(fiobj_obj2cstr(rag_value).data, "1") == 0;
+    fiobj_free(rag_key);
+    if(rag || rhmem == NULL){
       fio_str_info_s rb = fiobj_obj2cstr(json);
       if (rb.len >= rhsize) {
         free(request_body);
