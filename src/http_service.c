@@ -1,4 +1,6 @@
 #include "main.h"
+#include <ctype.h>
+#include <pthread.h>
 
 
 static FIOBJ paths = FIOBJ_INVALID;
@@ -8,35 +10,103 @@ static FIOBJ paths = FIOBJ_INVALID;
 volatile FIOBJ hssi_s = FIOBJ_INVALID;
 
 
-static char* rhmem = NULL;
-static size_t rhsize = 32768; // 32kB, should be enough for most of the cases
+typedef struct pending_memory_s {
+  char *session_id;
+  char *request;
+  struct pending_memory_s *next;
+} pending_memory_t;
 
-// Helper functions
+static pthread_mutex_t pending_memory_lock = PTHREAD_MUTEX_INITIALIZER;
+static pending_memory_t *pending_memory_head = NULL;
 
-static void* create_shared_memory(size_t size)
+static bool valid_session_id(const char *session_id)
 {
-  int protection = PROT_READ | PROT_WRITE;
-  int visibility = MAP_SHARED | MAP_ANONYMOUS;
-  return mmap(NULL, size, protection, visibility, -1, 0);
+  if (!session_id || !*session_id) return false;
+  for (const unsigned char *p = (const unsigned char *)session_id; *p; p++)
+    if (!isalnum(*p) && *p != '-' && *p != '_') return false;
+  return true;
 }
 
-static void erase_shmem(size_t size)
+static void discard_pending_memory(const char *session_id)
 {
-  if(rhmem != NULL)
-  {
-    memset(rhmem, 0, size);
+  pthread_mutex_lock(&pending_memory_lock);
+  pending_memory_t **entry = &pending_memory_head;
+  while (*entry) {
+    if (strcmp((*entry)->session_id, session_id) == 0) {
+      pending_memory_t *removed = *entry;
+      *entry = removed->next;
+      free(removed->session_id);
+      free(removed->request);
+      free(removed);
+      break;
+    }
+    entry = &(*entry)->next;
   }
-  int r = munmap(NULL, size);
-  if(r != 0)
-  {
-    log_error("%s", "Failed to unmap memory");
+  pthread_mutex_unlock(&pending_memory_lock);
+}
+
+static bool store_pending_memory(const char *session_id, char *request)
+{
+  pending_memory_t *entry = calloc(1, sizeof(*entry));
+  if (!entry) return false;
+  entry->session_id = strdup(session_id);
+  entry->request = request;
+  if (!entry->session_id) {
+    free(entry);
+    return false;
   }
+  pthread_mutex_lock(&pending_memory_lock);
+  pending_memory_t **current = &pending_memory_head;
+  while (*current) {
+    if (strcmp((*current)->session_id, session_id) == 0) {
+      pending_memory_t *old = *current;
+      entry->next = old->next;
+      *current = entry;
+      free(old->session_id);
+      free(old->request);
+      free(old);
+      pthread_mutex_unlock(&pending_memory_lock);
+      return true;
+    }
+    current = &(*current)->next;
+  }
+  entry->next = pending_memory_head;
+  pending_memory_head = entry;
+  pthread_mutex_unlock(&pending_memory_lock);
+  return true;
+}
+
+static char *take_pending_memory(const char *session_id)
+{
+  char *request = NULL;
+  pthread_mutex_lock(&pending_memory_lock);
+  pending_memory_t **entry = &pending_memory_head;
+  while (*entry) {
+    if (strcmp((*entry)->session_id, session_id) == 0) {
+      pending_memory_t *removed = *entry;
+      *entry = removed->next;
+      request = removed->request;
+      free(removed->session_id);
+      free(removed);
+      break;
+    }
+    entry = &(*entry)->next;
+  }
+  pthread_mutex_unlock(&pending_memory_lock);
+  return request;
 }
 
 static void on_memory_header_present(http_s *h)
 {
   FIOBJ headers = h->headers;
   FIOBJ r = http_req2str(h);
+  FIOBJ query_cp = fiobj_str_copy(h->query);
+  char *session_id = read_string_since(fiobj_obj2cstr(query_cp).data, "=");
+  if (!valid_session_id(session_id)) {
+    fiobj_free(query_cp);
+    fiobj_free(r);
+    return;
+  }
   FIOBJ mem_hdr_key = fiobj_str_new("x-memory", 8);
   int is_present = fiobj_hash_haskey(headers, mem_hdr_key);
   log_debug("MEM-HDR: %d", is_present);
@@ -51,7 +121,8 @@ static void on_memory_header_present(http_s *h)
       if(strcmp(fiobj_obj2cstr(memory_config).data, fiobj_obj2cstr(mem_off_str).data) == 0)
       {
         log_debug("Memory header is set to 0, skipping");
-        rhmem = NULL;
+        discard_pending_memory(session_id);
+        fiobj_free(query_cp);
         fiobj_free(r);
         fiobj_free(mem_hdr_key);
         //fiobj_free(memory_config);
@@ -61,20 +132,24 @@ static void on_memory_header_present(http_s *h)
       fio_str_info_s b = fiobj_obj2cstr(h->body);
       char* msg = newest_message_from_request(b.data);
       char* model = malloc(MODEL_NAME_L);
-      FIOBJ query_cp = fiobj_str_copy(h->query);
-      char* sessid = fiobj_obj2cstr(query_cp).data;
-      sessid = read_string_since(sessid, "=");
       extract_model(&model, b.data);
-      FILE *fp;
-      char* fname = malloc(strlen(sessid)+14); // + 14 because we add _message suffix to it
-      sprintf(fname, "tools/%s_message", sessid);
-      fp = fopen(fname, "w");
+      char fname[512];
+      int fname_len = snprintf(fname, sizeof(fname), "tools/%s_message", session_id);
+      FILE *fp = fname_len > 0 && (size_t)fname_len < sizeof(fname) ? fopen(fname, "w") : NULL;
+      if (!fp) {
+        log_warn("Unable to prepare memory input.");
+        fiobj_free(query_cp);
+        fiobj_free(r);
+        fiobj_free(mem_hdr_key);
+        fiobj_free(mem_off_str);
+        return;
+      }
       fprintf(fp, "%s", msg);
       fclose(fp);
       // Memory script shall be deployed not as a tool, but with a server itself or configured through .json
       char* memory_result = malloc(MEMRES_L);
       memset(memory_result, 0, MEMRES_L);
-      char *memory_args[] = {model, sessid, NULL};
+      char *memory_args[] = {model, session_id, NULL};
       if (!execute_tool_argv("python", "tools/memory.py", memory_args, memory_result, MEMRES_L))
           log_warn("Memory tool execution failed.");
       FIOBJ memory_message = fiobj_hash_new();
@@ -85,16 +160,24 @@ static void on_memory_header_present(http_s *h)
       // FIXME: Move keys and value objects into refference access variable, so those could be freed
       fiobj_hash_set(memory_message, role_key_s, system_key_s);
       fiobj_hash_set(memory_message, content_key_s, memory_message_obj);
-      char* req_handle = malloc(b.len);
-      memset(req_handle, 0, b.len);
-      sprintf(req_handle, "%s", b.data);
-      push_on_top_curr_req_messages(memory_message, &req_handle);
-      //rhsize = strlen(req_handle);
-      if(rhmem == NULL){
-        rhmem = (char*)create_shared_memory(rhsize);
+      char* req_handle = malloc(b.len + 1);
+      if (!req_handle) {
+        free(memory_result);
+        fiobj_free(query_cp);
+        fiobj_free(memory_message);
+        fiobj_free(r);
+        fiobj_free(mem_hdr_key);
+        fiobj_free(mem_off_str);
+        return;
       }
-      memset(rhmem, 0, rhsize);
-      strncpy(rhmem, req_handle, rhsize);
+      memcpy(req_handle, b.data, b.len + 1);
+      char *original_req_handle = req_handle;
+      push_on_top_curr_req_messages(memory_message, &req_handle);
+      if (req_handle != original_req_handle)
+        free(original_req_handle);
+      if (!store_pending_memory(session_id, req_handle))
+        free(req_handle);
+      free(memory_result);
       fiobj_free(query_cp);
       fiobj_free(memory_message_obj);
       fiobj_free(role_key_s);
@@ -103,8 +186,19 @@ static void on_memory_header_present(http_s *h)
       fiobj_free(memory_message);
       fiobj_free(r);
       fiobj_free(mem_hdr_key);
-      free(fname);
     }
+    else
+    {
+      fiobj_free(query_cp);
+      fiobj_free(r);
+      fiobj_free(mem_hdr_key);
+    }
+  }
+  else
+  {
+    fiobj_free(query_cp);
+    fiobj_free(r);
+    fiobj_free(mem_hdr_key);
   }
 }
 
@@ -133,33 +227,41 @@ static void on_chat_message(http_s *h) {
 
   if(is_post == 0){
     char* response;
-    log_debug("%d", rhsize);
-    char* request_body = malloc(rhsize);
-    memset(request_body, 0, rhsize);
+    char* request_body = NULL;
     FIOBJ rag_key = fiobj_str_new("x-rag", 5);
     FIOBJ rag_value = fiobj_hash_get(h->headers, rag_key);
     bool rag = fiobj_type_is(rag_value, FIOBJ_T_STRING) == 1 &&
         strcmp(fiobj_obj2cstr(rag_value).data, "1") == 0;
     fiobj_free(rag_key);
-    if(rag || rhmem == NULL){
+    if(rag){
       fio_str_info_s rb = fiobj_obj2cstr(json);
-      if (rb.len >= rhsize) {
-        free(request_body);
+      request_body = malloc(rb.len + 1);
+      if (!request_body) {
         fiobj_free(query_cp);
-        http_send_error(h, 413);
+        http_send_error(h, 500);
         return;
       }
       memcpy(request_body, rb.data, rb.len);
-    } 
-    else 
-    {
-      strncpy(request_body, rhmem, rhsize);
-      erase_shmem(rhsize);
+      request_body[rb.len] = '\0';
+    } else {
+      request_body = take_pending_memory(sess_id_raw);
+      if (!request_body) {
+        fio_str_info_s rb = fiobj_obj2cstr(json);
+        request_body = malloc(rb.len + 1);
+        if (!request_body) {
+          fiobj_free(query_cp);
+          http_send_error(h, 500);
+          return;
+        }
+        memcpy(request_body, rb.data, rb.len);
+        request_body[rb.len] = '\0';
+      }
     }
     FIOBJ key = fiobj_str_new(sess_id_raw, strlen(sess_id_raw));
     http_sse_s* hssi = (http_sse_s*)fiobj_ptr_unwrap(fiobj_hash_get(hssi_s, key));
     log_debug("HSSI handles count: %d", fiobj_hash_count(hssi_s));
     pass_chat_message(sess_id_raw, request_body, &response, hssi, h);
+    free(request_body);
     if(strcmp(response, "no_id") == 0)
     {
       http_set_header(h, fiobj_str_new("X-Precondition", 13), fiobj_str_new("Sent too early, first initiate SSE connection", 46));
@@ -218,6 +320,7 @@ static void on_sse_close(http_sse_s* sse){
   FIOBJ skey = fiobj_str_new(sse->udata, strlen(sse->udata));
   log_debug("%s :: %s", "TRY-DISCONN", sse->udata);
   fiobj_hash_remove(hssi_s, skey);
+  discard_pending_memory(sse->udata);
   log_debug("%s", "OK-DISCONN");
   log_info("Session for %s disconnected", sse->udata);
 }

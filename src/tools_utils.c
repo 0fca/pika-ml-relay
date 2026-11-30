@@ -52,6 +52,7 @@ bool execute_tool_argv(const char *engine, const char *name, char *const args[],
         close(fd[0]); close(fd[1]); return false;
     }
     int err = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO);
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, fd[1], STDERR_FILENO);
     if (!err) err = posix_spawn_file_actions_addclose(&actions, fd[0]);
     if (!err) err = posix_spawn_file_actions_addclose(&actions, fd[1]);
     if (!err) err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);

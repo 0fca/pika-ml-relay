@@ -163,7 +163,11 @@ void apnd_toolsec2req(FIOBJ container, char** req_handle, char* toolname, char* 
                 char* params_json_str = strdup(fiobj_obj2cstr(fiobj_hash_get(cmd, params)).data);
 
                 log_debug("REQ-PREP: %s, %s", url, engine);
-                download_tool(url, name, token);
+                if (!download_tool(url, name, token)) {
+                    log_warn("Skipping unavailable tool.");
+                    fiobj_free(cmd);
+                    continue;
+                }
                 FIOBJ parsed_params_json = FIOBJ_INVALID;
                 if(params_json_str == NULL || strcmp(params_json_str, "") == 0)
                 {
