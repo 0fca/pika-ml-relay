@@ -1,5 +1,7 @@
 #include "main.h"
 #include "relay_client.h"
+#include <errno.h>
+#include <sys/stat.h>
 
 // Dynamic model list loaded from Ollama /api/tags at startup.
 // Falls back to config.json "tool_support" if present.
@@ -183,108 +185,115 @@ bool supports_tools(char* model)
     return false;
 }
 
-size_t write_curl_callback(void* ptr, size_t size, size_t nmemb, FILE* fp)
+#define TOOL_DOWNLOAD_LIMIT (1024U * 1024U)
+
+typedef struct {
+    FILE *file;
+    size_t bytes;
+} download_context_t;
+
+static size_t write_download_callback(void *ptr, size_t size, size_t nmemb, void *userdata)
 {
-    size_t written = fwrite(ptr, size, nmemb, fp);
+    download_context_t *ctx = userdata;
+    if (!ctx || size == 0 || nmemb > TOOL_DOWNLOAD_LIMIT / size ||
+        ctx->bytes > TOOL_DOWNLOAD_LIMIT - size * nmemb)
+        return 0;
+    size_t written = fwrite(ptr, size, nmemb, ctx->file);
+    if (written == nmemb)
+        ctx->bytes += size * written;
     return written;
 }
 
-int iterate_over_args(FIOBJ o, void* parsed)
+static bool valid_tool_filename(const char *name)
 {
-    char* param = NULL;
-    FIOBJ json_str = FIOBJ_INVALID;
-    if (fiobj_type_is(o, FIOBJ_T_STRING) == 1)
-    {
-        param = fiobj_obj2cstr(o).data;
-    }
-    else if (fiobj_type_is(o, FIOBJ_T_NUMBER) == 1 ||
-             fiobj_type_is(o, FIOBJ_T_FLOAT) == 1 ||
-             o == fiobj_true() || o == fiobj_false() || o == fiobj_null())
-    {
-        param = fiobj_obj2cstr(o).data;
-    }
-    else if (fiobj_type_is(o, FIOBJ_T_ARRAY) == 1)
-    {
-        // Recurse into array elements individually
-        for (size_t i = 0; i < fiobj_ary_count(o); i++)
-        {
-            iterate_over_args(fiobj_ary_index(o, (int64_t)i), parsed);
-        }
-        return 0;
-    }
-    else
-    {
-        // Hash or other complex type — serialize to JSON
-        json_str = fiobj_obj2json(o, 0);
-        if (json_str != FIOBJ_INVALID)
-        {
-            param = fiobj_obj2cstr(json_str).data;
-        }
-    }
-
-    if (!param)
-    {
-        log_error("iterate_over_args: could not convert argument to string");
-        if (json_str != FIOBJ_INVALID) fiobj_free(json_str);
-        return 0;
-    }
-
-    char* enclosed_param = malloc(strlen(param) + 3);
-    sprintf(enclosed_param, "'%s'", param);
-    strcat(parsed, enclosed_param);
-    strcat(parsed, " ");
-    free(enclosed_param);
-    if (json_str != FIOBJ_INVALID) fiobj_free(json_str);
-    return 0;
+    return name && *name && strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
+           name[0] != '-' && !strpbrk(name, "/\\\r\n\t");
 }
 
-void parse_arguments_hash(FIOBJ arguments, char* parsed)
+static bool execute_download(const char *full_url, const char *name, const char *token)
 {
-    if(fiobj_type_is(arguments, FIOBJ_T_HASH) == 0)
-    {
-        return;
+    if (!full_url || !*full_url || !valid_tool_filename(name))
+        return false;
+
+    size_t name_len = strlen(name);
+    if (name_len > 240)
+        return false;
+    char *temporary_name = malloc(name_len + sizeof(".tmp.XXXXXX"));
+    if (!temporary_name)
+        return false;
+    snprintf(temporary_name, name_len + sizeof(".tmp.XXXXXX"), "%s.tmp.XXXXXX", name);
+
+    int fd = mkstemp(temporary_name);
+    if (fd < 0) {
+        free(temporary_name);
+        return false;
     }
-    size_t ret = fiobj_each1(arguments, (size_t)0, iterate_over_args, parsed);
-    log_debug("Parsed Params From Function: %s", parsed);
-}
+    FILE *file = fdopen(fd, "wb");
+    if (!file) {
+        close(fd);
+        unlink(temporary_name);
+        free(temporary_name);
+        return false;
+    }
 
-
-void execute_download(char* full_url, char *name, char* token)
-{
-    log_debug("DWN: %s", full_url);
     CURL *curl = curl_easy_init();
-    if(curl){
-        FILE* fp = fopen(name, "wb+");
+    struct curl_slist *headers = NULL;
+    download_context_t download = {.file = file};
+    bool ok = false;
+    if (curl) {
+        bool request_ready = true;
         curl_easy_setopt(curl, CURLOPT_URL, full_url);
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_curl_callback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_download_callback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &download);
+        curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)TOOL_DOWNLOAD_LIMIT);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+        curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 
-        struct curl_slist *headers = NULL;
-        if (token && strlen(token) > 0) {
-            size_t token_len = strlen(token) + 15; // "Authorization: Bearer " + token
-            char* auth_header = malloc(token_len);
-            sprintf(auth_header, "Authorization: %s", token);
-            log_debug("Auth Header: %s", auth_header);
-            headers = curl_slist_append(headers, auth_header);
-            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        if (token && *token) {
+            size_t token_len = strlen(token);
+            size_t header_len = strlen("Authorization: ") + token_len + 1;
+            char *auth_header = malloc(header_len);
+            if (auth_header) {
+                snprintf(auth_header, header_len, "Authorization: %s", token);
+                headers = curl_slist_append(NULL, auth_header);
+                free(auth_header);
+                request_ready = headers != NULL;
+                if (request_ready)
+                    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            }
+            else
+                request_ready = false;
         }
 
-        curl_easy_perform(curl);
-        if (headers) {
-            curl_slist_free_all(headers);
+        if (request_ready) {
+            CURLcode result = curl_easy_perform(curl);
+            long status = 0;
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+            ok = result == CURLE_OK && status >= 200 && status < 300 &&
+                 download.bytes > 0 && fflush(file) == 0;
         }
         curl_easy_cleanup(curl);
-        fclose(fp);
     }
+    curl_slist_free_all(headers);
+    if (fclose(file) != 0)
+        ok = false;
+    if (ok && rename(temporary_name, name) != 0)
+        ok = false;
+    if (!ok)
+        unlink(temporary_name);
+    free(temporary_name);
+    if (!ok)
+        log_warn("Tool download failed.");
+    return ok;
 }
 
-void download_tool(char *tool_url, char *name, char *token)
+bool download_tool(const char *tool_url, const char *name, const char *token)
 {
-    /*shmfid = shmget(IPC_PRIVATE, strlen(name), IPC_CREAT | IPC_EXCL | S_IRUSR | S_IWUSR);
-    char *fname_addr;
-    char *shmfname = shmat(shmfid, fname_addr, 0);
-    sprintf(shmfname, "%s", name);
-    shmdt(shmfname);*/
-    execute_download(tool_url, name, token);
+    return execute_download(tool_url, name, token);
 }
