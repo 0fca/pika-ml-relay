@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ARCHIVE_URL="https://api-core.lukas-bownik.net/Api/v1/Storage/bfda6a6c-0d79-449f-bb1c-61290c893b62/CfDJ8LsBlU4lsdhErj4p57UvBQVR0XYvmhgYhApOsoOlxkEA_-U8uyUEaQFqBV3eZgH1c-ns_n-h5Hcik6fTsGoXIy7T8v3s1K7iD-7DqRl_Y3raDXVg1L9I60Uig3e88G2_w-j7Ax761FOs6icQLWJMZjCey6hP6yJ5sqGiZYhPd-Jg"
+ARCHIVE_NAME="$(basename "$ARCHIVE_URL")"
+
+cd "$WORKDIR"
+
+# 1. Download and install Ollama
+echo "==> Installing Ollama..."
+curl -fsSL https://ollama.com/install.sh | sh
+
+# 2. Pull the lfm2.5-thinking model
+echo "==> Pulling lfm2.5-thinking model..."
+ollama pull lfm2.5-thinking
+
+# 3. Download the archive
+echo "==> Downloading archive from $ARCHIVE_URL..."
+curl -fSL -o "$ARCHIVE_NAME" "$ARCHIVE_URL"
+
+# 4. Unpack the gzip-compressed tarball
+echo "==> Unpacking $ARCHIVE_NAME..."
+tar -zxf "$ARCHIVE_NAME"
+
+echo "==> Done. Archive contents extracted to $WORKDIR"
