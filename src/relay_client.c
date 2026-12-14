@@ -1,4 +1,6 @@
 #include "main.h"
+#include "execution.h"
+#include <openssl/crypto.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <curl/curl.h>
@@ -423,6 +425,8 @@ typedef struct {
     size_t used;
     bool done;
     bool failed;
+    bool execution;
+    size_t output_bytes;
 } rag_stream_t;
 
 static int rag_emit(rag_stream_t *stream, const char *event, const char *data, size_t len)
@@ -448,6 +452,15 @@ static bool rag_record(rag_stream_t *stream)
     FIOBJ done_key = fiobj_str_new("done", 4);
     FIOBJ message_key = fiobj_str_new("message", 7);
     bool error = fiobj_hash_haskey(obj, error_key);
+    if (stream->execution) {
+        FIOBJ tool_key = fiobj_str_new("tool_calls", 10);
+        FIOBJ message = fiobj_hash_get(obj, message_key);
+        error = error || fiobj_hash_haskey(obj, tool_key) ||
+            (fiobj_type(message) == FIOBJ_T_HASH && fiobj_hash_haskey(message, tool_key));
+        fiobj_free(tool_key);
+        if (stream->used > EXECUTION_RESPONSE_LIMIT - stream->output_bytes) error = true;
+        else stream->output_bytes += stream->used;
+    }
     bool done = fiobj_hash_get(obj, done_key) == fiobj_true();
     bool valid = fiobj_type(fiobj_hash_get(obj, message_key)) == FIOBJ_T_HASH;
     fiobj_free(error_key); fiobj_free(done_key); fiobj_free(message_key);
@@ -488,6 +501,22 @@ static int rag_progress(void *userdata, curl_off_t dltotal, curl_off_t dlnow,
 static void *rag_worker(void *arg)
 {
     rag_stream_t *stream = arg;
+    long remaining_ms = 240000;
+    if (stream->execution) {
+        size_t length = strlen(stream->request);
+        char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms);
+        OPENSSL_cleanse(stream->request, length);
+        free(stream->request);
+        stream->request = prepared;
+        if (!prepared) {
+            const char *error = "Knowledge retrieval or context preparation failed.";
+            rag_emit(stream, "errmessage", error, strlen(error));
+            http_sse_free(stream->sse);
+            execution_release_slot();
+            free(stream);
+            return NULL;
+        }
+    }
     CURL *curl = curl_easy_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
     stream->line = malloc(RAG_RECORD_LIMIT + 1);
@@ -505,7 +534,7 @@ static void *rag_worker(void *arg)
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 240L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms);
         curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
         result = curl_easy_perform(curl);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
@@ -524,17 +553,20 @@ static void *rag_worker(void *arg)
     free(stream->line);
     free(stream->request);
     http_sse_free(stream->sse);
+    if (stream->execution) execution_release_slot();
     free(stream);
     return NULL;
 }
 
-static bool start_rag_stream(http_sse_s *sse, const char *request)
+static bool start_stream(http_sse_s *sse, const char *request, bool execution)
 {
     rag_stream_t *stream = calloc(1, sizeof(*stream));
     if (!stream) return false;
     stream->request = strdup(request);
     if (!stream->request) { free(stream); return false; }
+    stream->execution = execution;
     stream->sse = http_sse_dup(sse);
+    if (!stream->sse) { free(stream->request); free(stream); return false; }
     pthread_t thread;
     if (pthread_create(&thread, NULL, rag_worker, stream) != 0) {
         http_sse_free(stream->sse);
@@ -545,6 +577,9 @@ static bool start_rag_stream(http_sse_s *sse, const char *request)
     pthread_detach(thread);
     return true;
 }
+
+static bool start_rag_stream(http_sse_s *sse, const char *request) { return start_stream(sse, request, false); }
+bool start_execution_stream(http_sse_s *sse, const char *request) { return start_stream(sse, request, true); }
 
 void pass_chat_message(char *sess_id, char *request, char **response, http_sse_s *hssi, http_s *h)
 {

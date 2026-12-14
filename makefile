@@ -60,7 +60,7 @@ LIB_PRIVATE_SUBFOLDERS=
 #############################################################################
 
 # any libraries required (only names, ommit the "-l" at the begining)
-LINKER_LIBS=pthread m
+LINKER_LIBS=pthread m json-c crypto
 # optimization level.
 OPTIMIZATION=-O2
 # Warnings... i.e. -Wpedantic -Weverything -Wno-format-pedantic
