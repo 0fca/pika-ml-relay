@@ -488,9 +488,14 @@ char *execution_structured_answer(const char *body, size_t length, size_t source
 {
     json_object *root = parse(body, length), *inner = NULL, *frame = NULL;
     char *result = NULL;
+    const char *reject = "invalid_terminal";
     if (!root || source_count > MAX_PASSAGES || !flag(field(root, "done"), true) || field(root, "error")) goto cleanup;
     const char *reason = str(field(root, "done_reason"), 1, 32);
-    if (!reason || strcmp(reason, "stop")) goto cleanup;
+    if (!reason || strcmp(reason, "stop")) {
+        reject = reason && !strcmp(reason, "length") ? "output_limit" : "completion_reason";
+        goto cleanup;
+    }
+    reject = "invalid_message";
     json_object *msg = field(root, "message"), *tools = field(msg, "tool_calls"), *top_tools = field(root, "tool_calls");
     if (!msg || !json_object_is_type(msg, json_type_object) ||
         (tools && (!json_object_is_type(tools, json_type_array) || json_object_array_length(tools))) ||
@@ -499,6 +504,7 @@ char *execution_structured_answer(const char *body, size_t length, size_t source
     if (thinking && (!json_object_is_type(thinking, json_type_string) || json_object_get_string_len(thinking))) goto cleanup;
     const char *raw = str(field(msg, "content"), 1, 16384);
     if (!raw) goto cleanup;
+    reject = "invalid_schema";
     inner = parse(raw, strlen(raw));
     if (!SHAPE(inner, "status", "answer", "sourceIds")) goto cleanup;
     const char *state = str(field(inner, "status"), 1, 16);
@@ -513,7 +519,10 @@ char *execution_structured_answer(const char *body, size_t length, size_t source
         if (!isspace(*p)) nonblank = true;
         if (*p < 32 && *p != '\\t') goto cleanup;
     }
-    if (!nonblank || chars > 600 || (!strcmp(state, "found") && !json_object_array_length(ids))) goto cleanup;
+    reject = "answer_limit";
+    if (!nonblank || chars > 600) goto cleanup;
+    reject = "invalid_citations";
+    if (!strcmp(state, "found") && !json_object_array_length(ids)) goto cleanup;
     unsigned seen = 0;
     char normalized[2500];
     size_t used = (size_t)snprintf(normalized, sizeof(normalized), "%s", answer);
@@ -536,8 +545,11 @@ char *execution_structured_answer(const char *body, size_t length, size_t source
     json_object_object_add(frame, "done_reason", json_object_new_string("stop"));
     json_object *eval = field(root, "eval_count");
     if (number(eval, 0, 8192) >= 0) json_object_object_add(frame, "eval_count", json_object_get(eval));
+    reject = "allocation";
     result = strdup(json_object_to_json_string_ext(frame, JSON_C_TO_STRING_PLAIN));
 cleanup:
+    if (!result) log_warn("Execution V1 structured rejection: reason=%s", reject);
+    else log_info("Execution V1 structured answer validated.");
     if (frame) json_object_put(frame);
     if (inner) json_object_put(inner);
     if (root) json_object_put(root);

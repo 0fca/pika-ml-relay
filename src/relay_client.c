@@ -1,6 +1,7 @@
 #include "main.h"
 #include "execution.h"
 #include <openssl/crypto.h>
+#include <stdint.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <curl/curl.h>
