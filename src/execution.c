@@ -541,6 +541,13 @@ char *execution_structured_answer(const char *body, size_t length, size_t source
     }
     frame = json_object_new_object();
     json_object_object_add(frame, "message", message("assistant", normalized));
+    /* Trusted adapter metadata, not raw model output. Consumers need the validated
+       status and citation set rather than inferring them from prose. */
+    json_object *grounded = json_object_new_object();
+    json_object_object_add(grounded, "status", json_object_new_string(state));
+    json_object_object_add(grounded, "answer", json_object_new_string(answer));
+    json_object_object_add(grounded, "sourceIds", json_object_get(ids));
+    json_object_object_add(frame, "grounded_result", grounded);
     json_object_object_add(frame, "done", json_object_new_boolean(true));
     json_object_object_add(frame, "done_reason", json_object_new_string("stop"));
     json_object *eval = field(root, "eval_count");
