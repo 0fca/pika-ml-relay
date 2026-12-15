@@ -426,6 +426,8 @@ typedef struct {
     bool done;
     bool failed;
     bool execution;
+    bool structured;
+    size_t source_count;
     size_t output_bytes;
 } rag_stream_t;
 
@@ -476,7 +478,14 @@ static bool rag_record(rag_stream_t *stream)
 static size_t rag_write(char *ptr, size_t size, size_t nmemb, void *userdata)
 {
     rag_stream_t *stream = userdata;
+    if (size && nmemb > SIZE_MAX / size) return 0;
     size_t len = size * nmemb;
+    if (stream->structured) {
+        if (len > 65536U - stream->used) { stream->failed = true; return 0; }
+        memcpy(stream->line + stream->used, ptr, len);
+        stream->used += len;
+        return len;
+    }
     for (size_t i = 0; i < len; i++) {
         if (stream->done) return len;
         if (ptr[i] == '\n') {
@@ -504,7 +513,7 @@ static void *rag_worker(void *arg)
     long remaining_ms = 240000;
     if (stream->execution) {
         size_t length = strlen(stream->request);
-        char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms);
+        char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms, &stream->structured, &stream->source_count);
         OPENSSL_cleanse(stream->request, length);
         free(stream->request);
         stream->request = prepared;
@@ -538,7 +547,19 @@ static void *rag_worker(void *arg)
         curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
         result = curl_easy_perform(curl);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        if (result == CURLE_OK && !stream->done && stream->used)
+        if (stream->structured) {
+            if (result == CURLE_OK && status == 200 && !stream->failed) {
+                char *frame = execution_structured_answer(stream->line, stream->used, stream->source_count);
+                if (frame) {
+                    stream->done = rag_emit(stream, "usermessage-chk", frame, strlen(frame)) == 0;
+                    free(frame);
+                }
+                if (!stream->done) {
+                    stream->failed = true;
+                    log_warn("Execution V1 structured answer rejected (invalid schema, citations or termination).");
+                }
+            }
+        } else if (result == CURLE_OK && !stream->done && stream->used)
             stream->failed = !rag_record(stream);
     }
     if (!stream->done || stream->failed || result != CURLE_OK || status != 200) {
