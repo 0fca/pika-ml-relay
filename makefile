@@ -60,7 +60,7 @@ LIB_PRIVATE_SUBFOLDERS=
 #############################################################################
 
 # any libraries required (only names, ommit the "-l" at the begining)
-LINKER_LIBS=pthread m
+LINKER_LIBS=pthread m json-c crypto
 # optimization level.
 OPTIMIZATION=-O2
 # Warnings... i.e. -Wpedantic -Weverything -Wno-format-pedantic
@@ -641,6 +641,11 @@ $(TMP_ROOT)/%.d: ;
 # Tasks - Testing
 #############################################################################
 
+
+.PHONY : test/execution-structured
+test/execution-structured: | create_tree
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -o $(TMP_ROOT)/execution_structured_test
+	$(TMP_ROOT)/execution_structured_test
 
 .PHONY : test
 test: | clean

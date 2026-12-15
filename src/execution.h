@@ -1,0 +1,24 @@
+#ifndef PMR_EXECUTION_H
+#define PMR_EXECUTION_H
+#include "http.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+#define EXECUTION_BODY_LIMIT (256U * 1024U)
+#define EXECUTION_RESPONSE_LIMIT (8U * 1024U * 1024U)
+#define EXECUTION_SESSION_PREFIX "exec-"
+
+bool execution_enabled(void);
+bool execution_authenticate(http_s *h);
+bool execution_session_id(const char *id);
+bool execution_reserved_id(const char *id);
+bool execution_register(http_sse_s *sse);
+void execution_unregister(http_sse_s *sse);
+void execution_handle_post(http_s *h);
+bool execution_validate(const char *body, size_t length);
+char *execution_prepare(const char *body, size_t length, http_sse_s *sse, long *remaining_ms, bool *structured, size_t *source_count);
+/* Returns an owned, normalized terminal frame only for a valid structured answer. */
+char *execution_structured_answer(const char *body, size_t length, size_t source_count);
+bool start_execution_stream(http_sse_s *sse, const char *request);
+void execution_release_slot(void);
+#endif

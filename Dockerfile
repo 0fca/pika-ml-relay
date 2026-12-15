@@ -11,7 +11,7 @@ RUN mkdir -p /app/log
 
 RUN apt-get update
 RUN apt-get -y install make gcc libcurl4-gnutls-dev zlib1g zlib1g-dev build-essential libffi-dev\
-    libssl-dev libc6-dev libsqlite3-dev tesseract-ocr tesseract-ocr-pol
+    libssl-dev libjson-c-dev libc6-dev libsqlite3-dev tesseract-ocr tesseract-ocr-pol
 
 ENV PATH="/app/python:${PATH}"
 WORKDIR /app

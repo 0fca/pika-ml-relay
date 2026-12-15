@@ -1,4 +1,5 @@
 #include "main.h"
+#include "execution.h"
 #include <ctype.h>
 #include <pthread.h>
 
@@ -224,6 +225,11 @@ static void on_chat_message(http_s *h) {
   char* sess_id_raw = fiobj_obj2cstr(query_cp).data;
   log_debug("%s", sess_id_raw);
   sess_id_raw = read_string_since(sess_id_raw, "=");
+  if (!valid_session_id(sess_id_raw) || execution_reserved_id(sess_id_raw)) {
+    fiobj_free(query_cp);
+    http_send_error(h, 400);
+    return;
+  }
 
   if(is_post == 0){
     char* response;
@@ -284,6 +290,7 @@ static void on_chat_message(http_s *h) {
 // Server-based functions
 
 static void on_http_request(http_s *h) {
+  if (compare_string(h->path, "/chat/execute") == 0) { execution_handle_post(h); return; }
   // Handle /models directly (not in config endpoints)
   if(compare_string(h->path, "/models") == 0){
     on_models_request(h);
@@ -294,6 +301,8 @@ static void on_http_request(http_s *h) {
     char* path = fiobj_obj2cstr(fiobj_hash_get(paths, key)).data;
     if(compare_string(h->path, path) == 0){
       if(strcmp(path, "/chat/message") == 0){
+        fio_str_info_s q = fiobj_obj2cstr(h->query);
+        if (q.len >= 13 && !memcmp(q.data, "sess_id=exec-", 13)) { http_send_error(h, 400); return; }
         on_memory_header_present(h);
         on_chat_message(h);
         break;
@@ -303,7 +312,12 @@ static void on_http_request(http_s *h) {
 }
 
 static void on_sse_open(http_sse_s* sse) {
-  http_sse_set_timout(sse, fio_cli_get_i("-ping"));  
+  http_sse_set_timout(sse, fio_cli_get_i("-ping"));
+  if (execution_reserved_id(sse->udata)) {
+    if (execution_register(sse)) http_sse_write(sse, .event = {.data = "connection", .len = 10}, .data = {.data = "ready", .len = 5});
+    else http_sse_write(sse, .event = {.data = "errmessage", .len = 10}, .data = {.data = "Execution session unavailable.", .len = 30});
+    return;
+  }  
   FIOBJ val = fiobj_ptr_wrap(sse);
   FIOBJ skey = fiobj_str_new(sse->udata, strlen(sse->udata));
   log_debug("Handle wrapper pointer (On_SSE_Open): %p", val);
@@ -317,6 +331,7 @@ static void on_sse_open(http_sse_s* sse) {
 }
 
 static void on_sse_close(http_sse_s* sse){
+  if (execution_reserved_id(sse->udata)) { execution_unregister(sse); free(sse->udata); return; }
   FIOBJ skey = fiobj_str_new(sse->udata, strlen(sse->udata));
   log_debug("%s :: %s", "TRY-DISCONN", sse->udata);
   fiobj_hash_remove(hssi_s, skey);
@@ -334,6 +349,10 @@ static void on_sse_upgrade(http_s* request, char* requested_protocol, size_t len
     return;
   }
   sess_id_raw = read_string_since(sess_id_raw, "=");
+  if (!valid_session_id(sess_id_raw)) { http_send_error(request, 400); return; }
+  if (execution_reserved_id(sess_id_raw) && (!execution_session_id(sess_id_raw) || !execution_authenticate(request))) {
+    http_send_error(request, 403); return;
+  }
   http_upgrade2sse(request, 
                   .on_open = on_sse_open, 
                   .on_close = on_sse_close, 
