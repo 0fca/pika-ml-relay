@@ -644,7 +644,7 @@ $(TMP_ROOT)/%.d: ;
 
 .PHONY : test/execution-structured
 test/execution-structured: | create_tree
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -o $(TMP_ROOT)/execution_structured_test
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -lcurl -o $(TMP_ROOT)/execution_structured_test
 	$(TMP_ROOT)/execution_structured_test
 
 .PHONY : test

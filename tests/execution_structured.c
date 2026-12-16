@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "execution.h"
 #include <json-c/json.h>
 #include <stdio.h>
@@ -29,8 +30,32 @@ static void reject(const char *inner, const char *reason, size_t count, const ch
     check(!out, name);
     free(out);
 }
+static void test_conversation_contract(void)
+{
+    check(setenv("PMR_PROVIDER_NOTE_URL", "https://notes.example.test/evidence", 1) == 0, "test provider URL");
+    const char *base =
+        "{\"version\":1,\"model\":\"model\",\"systemPrompt\":\"\",\"question\":\"And day 3?\","
+        "\"history\":[],\"knowledgeSources\":[{\"provider\":\"pika-note\",\"scope\":{\"bucketId\":\"00000000-0000-0000-0000-000000000001\"},\"accessToken\":\"ng1.opaque\"}],"
+        "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":512,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60},\"think\":false";
+    char body[8192];
+    snprintf(body, sizeof(body), "%s}", base);
+    check(execution_validate(body, strlen(body)), "legacy V1 request");
+    snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"And day 3? Hunter stew recipe\",\"priorQuestions\":[\"Hunter stew recipe\",\"How long on day 1?\"]}}", base);
+    check(execution_validate(body, strlen(body)), "contextual V1 request");
+    snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[]}}", base);
+    check(!execution_validate(body, strlen(body)), "empty context rejected");
+    snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[{\"role\":\"assistant\",\"content\":\"old facts\"}]}}", base);
+    check(!execution_validate(body, strlen(body)), "assistant context rejected");
+    char too_long[502]; memset(too_long, 'x', 501); too_long[501] = 0;
+    snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"%s\",\"priorQuestions\":[\"question\"]}}", base, too_long);
+    check(!execution_validate(body, strlen(body)), "Note query over byte cap rejected");
+    char large_context[2049]; memset(large_context, 'x', 2048); large_context[2048] = 0;
+    snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[\"%s\"]}}", base, large_context);
+    check(!execution_validate(body, strlen(body)), "context over byte cap rejected");
+}
 int main(void)
 {
+    test_conversation_contract();
     char *out = run("{\"status\":\"found\",\"answer\":\"Yes.\",\"sourceIds\":[\"S1\"]}", "stop", 2);
     check(out != NULL, "valid found");
     json_object *root = json_tokener_parse(out), *msg = NULL, *content = NULL, *eval = NULL;
