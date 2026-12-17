@@ -6,6 +6,7 @@ COPY misc /app/misc
 COPY config.json /app/config.json
 COPY makefile /app/makefile
 COPY tests/ptr_smoke.c /app/tests/ptr_smoke.c
+COPY tests/ptr_acceptance.py /app/tests/ptr_acceptance.py
 
 RUN mkdir /app/www /app/tools /app/python
 RUN mkdir -p /app/log
