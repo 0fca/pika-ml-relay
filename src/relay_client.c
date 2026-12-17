@@ -1,5 +1,6 @@
 #include "main.h"
 #include "execution.h"
+#include "agent_tools.h"
 #include "plain_request.h"
 #include <openssl/crypto.h>
 #include <stdint.h>
@@ -159,6 +160,7 @@ typedef struct {
     bool failed;
     bool execution;
     bool structured;
+    bool tool_mode;
     size_t source_count;
     size_t output_bytes;
 } rag_stream_t;
@@ -246,7 +248,7 @@ static void *rag_worker(void *arg)
     long remaining_ms = 240000;
     if (stream->execution) {
         size_t length = strlen(stream->request);
-        char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms, &stream->structured, &stream->source_count);
+        char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms, &stream->structured, &stream->source_count, &stream->tool_mode);
         OPENSSL_cleanse(stream->request, length);
         free(stream->request);
         stream->request = prepared;
@@ -258,6 +260,17 @@ static void *rag_worker(void *arg)
             free(stream);
             return NULL;
         }
+    }
+    if (stream->tool_mode) {
+        if (!agent_tools_run(stream->request, stream->sse, remaining_ms)) {
+            const char *error = "Read-only tool execution or inference failed.";
+            rag_emit(stream, "errmessage", error, strlen(error));
+        }
+        free(stream->request);
+        http_sse_free(stream->sse);
+        execution_release_slot();
+        free(stream);
+        return NULL;
     }
     CURL *curl = curl_easy_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");

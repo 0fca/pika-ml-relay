@@ -143,7 +143,7 @@ static void check_ptr_startup(void)
       ptr_discover(&config, now + config.request_ms, NULL);
   }
   if (status == PTR_OK) {
-    log_info("PTR startup: authenticated fixture capability verified; operator-only execution");
+    log_info("PTR startup: authenticated fixture capability verified; per-turn authorization required");
   } else {
     log_warn("PTR startup: %s; ordinary inference remains enabled", ptr_status_name(status));
   }

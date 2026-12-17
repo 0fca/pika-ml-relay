@@ -644,7 +644,7 @@ $(TMP_ROOT)/%.d: ;
 
 .PHONY : test/execution-structured
 test/execution-structured: | create_tree
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -lcurl -lcrypto -o $(TMP_ROOT)/execution_structured_test
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/agent_tools.c src/ptr_client.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -lcurl -lcrypto -o $(TMP_ROOT)/execution_structured_test
 	$(TMP_ROOT)/execution_structured_test
 
 .PHONY : test
@@ -874,3 +874,8 @@ test/plain-request: | create_tree
 	$(TMP_ROOT)/plain_request_test
 	! grep -RE 'execute_tool_argv|execute_model_tool|download_tool|apnd_toolsec2req|posix_spawnp|memory\.py' src
 	! grep -E '/app/(tools|python)' Dockerfile
+
+.PHONY: test/agent-tools
+test/agent-tools: | create_tree
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/agent_tools.c tests/agent_tools.c -Wl,--gc-sections -ljson-c -o $(TMP_ROOT)/agent_tools_test
+	$(TMP_ROOT)/agent_tools_test
