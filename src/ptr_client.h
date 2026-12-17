@@ -44,4 +44,5 @@ const char *ptr_status_name(ptr_status);
 ptr_status ptr_registry_fetch(const ptr_config *, int64_t, const atomic_bool *, char **);
 ptr_status ptr_registry_invoke(const ptr_config *, const char *, int64_t, const atomic_bool *, char **);
 int64_t ptr_registry_deadline(const ptr_config *, int64_t);
+ptr_status ptr_registry_publish(const ptr_config *, const char *, const char *, int64_t, long *, char **);
 #endif

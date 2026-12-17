@@ -205,9 +205,9 @@ static int progress(void *arg, curl_off_t a, curl_off_t b, curl_off_t c, curl_of
     return (r->cancelled && atomic_load(r->cancelled)) || now < 0 || now >= r->deadline;
 }
 
-static ptr_status exchange(const ptr_config *c, const char *path, const char *body,
+static ptr_status exchange_with_secret(const ptr_config *c, const char *path, const char *body,
                            int64_t deadline, const atomic_bool *cancelled,
-                           reply *r, long *http_status)
+                           reply *r, long *http_status, const char *publication_secret)
 {
     if (!c || !c->enabled) return PTR_DISABLED;
     if (cancelled && atomic_load(cancelled)) return PTR_CANCELLED;
@@ -225,6 +225,14 @@ static ptr_status exchange(const ptr_config *c, const char *path, const char *bo
     ptr_status status = PTR_TRANSPORT;
     headers = curl_slist_append(NULL, "Content-Type: application/json");
     if (!headers) goto done;
+    if (publication_secret) {
+        char header[100];
+        int n = snprintf(header, sizeof(header), "X-PTR-Publication-Secret: %s", publication_secret);
+        if (n < 0 || (size_t)n >= sizeof(header)) goto done;
+        struct curl_slist *added = curl_slist_append(headers, header);
+        if (!added) goto done;
+        headers = added;
+    }
 #define SET(option, value) do { if (curl_easy_setopt(curl, option, value) != CURLE_OK) goto done; } while (0)
     SET(CURLOPT_URL, url);
     SET(CURLOPT_PROTOCOLS_STR, "https");
@@ -271,6 +279,13 @@ done:
     curl_easy_cleanup(curl);
     return status;
 #undef SET
+}
+
+static ptr_status exchange(const ptr_config *c, const char *path, const char *body,
+                           int64_t deadline, const atomic_bool *cancelled,
+                           reply *r, long *http_status)
+{
+    return exchange_with_secret(c, path, body, deadline, cancelled, r, http_status, NULL);
 }
 
 /* Protocol v1 replies contain only fixed ASCII identifiers, unsigned integers,
@@ -549,4 +564,23 @@ int64_t ptr_registry_deadline(const ptr_config *c, int64_t deadline)
     if (remaining > c->request_ms) remaining = c->request_ms;
     if (remaining > 10000) remaining = 10000;
     return wall < 0 || remaining <= 0 ? -1 : wall + remaining;
+}
+
+ptr_status ptr_registry_publish(const ptr_config *c, const char *body, const char *secret,
+                                int64_t deadline, long *http_status, char **out)
+{
+    *out = NULL;
+    *http_status = 0;
+    if (!secret || strlen(secret) != 64 || strspn(secret, "0123456789abcdef") != 64 ||
+        !body || strlen(body) > 128U * 1024U) return PTR_INVALID_ARGUMENT;
+    reply r;
+    ptr_status status = exchange_with_secret(c, "/internal/v2/publications", body, deadline, NULL, &r,
+                                              http_status, secret);
+    if (status != PTR_OK) return status;
+    if (memchr(r.data, 0, r.len)) return PTR_PROTOCOL_ERROR;
+    *out = malloc(r.len + 1);
+    if (!*out) return PTR_UNAVAILABLE;
+    memcpy(*out, r.data, r.len);
+    (*out)[r.len] = 0;
+    return PTR_OK;
 }
