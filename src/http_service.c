@@ -1,5 +1,6 @@
 #include "main.h"
 #include "execution.h"
+#include "agent_tools.h"
 #include <ctype.h>
 #include "plain_request.h"
 
@@ -87,6 +88,11 @@ static void on_chat_message(http_s *h) {
 // Server-based functions
 
 static void on_http_request(http_s *h) {
+  if (compare_string(h->path, "/chat/tools") == 0) {
+    if (!execution_authenticate(h)) { http_send_error(h, 403); return; }
+    if (compare_string(h->method, "GET") != 0) { http_send_error(h, 405); return; }
+    agent_tools_catalog_http(h); return;
+  }
   if (compare_string(h->path, "/chat/execute") == 0) { execution_handle_post(h); return; }
   // Handle /models directly (not in config endpoints)
   if(compare_string(h->path, "/models") == 0){

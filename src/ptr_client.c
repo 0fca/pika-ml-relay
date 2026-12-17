@@ -515,3 +515,38 @@ const char *ptr_status_name(ptr_status s)
         "busy","unavailable","worker_failed"};
     return (unsigned)s < sizeof(names)/sizeof(*names) ? names[s] : "unknown";
 }
+
+static ptr_status registry_exchange(const ptr_config *c, const char *path, const char *body,
+                                    int64_t deadline, const atomic_bool *cancelled, char **out)
+{
+    *out = NULL;
+    reply r;
+    long code = 0;
+    ptr_status status = exchange(c, path, body, deadline, cancelled, &r, &code);
+    if (status != PTR_OK) return status;
+    if (code == 401 || code == 403) return PTR_UNAUTHORIZED;
+    if (code == 429) return PTR_BUSY;
+    if (code == 504) return PTR_TIMEOUT;
+    if (code != 200) return PTR_REJECTED;
+    if (memchr(r.data, 0, r.len)) return PTR_PROTOCOL_ERROR;
+    *out = malloc(r.len + 1);
+    if (!*out) return PTR_UNAVAILABLE;
+    memcpy(*out, r.data, r.len);
+    (*out)[r.len] = 0;
+    return PTR_OK;
+}
+ptr_status ptr_registry_fetch(const ptr_config *c, int64_t deadline, const atomic_bool *cancelled, char **out)
+{
+    return registry_exchange(c, "/internal/v2/capabilities", NULL, deadline, cancelled, out);
+}
+ptr_status ptr_registry_invoke(const ptr_config *c, const char *body, int64_t deadline, const atomic_bool *cancelled, char **out)
+{
+    return registry_exchange(c, "/internal/v2/execute", body, deadline, cancelled, out);
+}
+int64_t ptr_registry_deadline(const ptr_config *c, int64_t deadline)
+{
+    int64_t remaining = deadline - ptr_mono_ms(), wall = clock_ms(CLOCK_REALTIME);
+    if (remaining > c->request_ms) remaining = c->request_ms;
+    if (remaining > 10000) remaining = 10000;
+    return wall < 0 || remaining <= 0 ? -1 : wall + remaining;
+}

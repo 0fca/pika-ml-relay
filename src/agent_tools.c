@@ -46,22 +46,147 @@ static int integer(json_object *value, int min, int max)
     return n >= min && n <= max ? (int)n : -1;
 }
 
+static bool identifier(const char *s, bool field_name)
+{
+    if (!s || !*s || strlen(s) > (field_name ? 32U : 64U)) return false;
+    if (!(*s >= 'a' && *s <= 'z') && !(field_name && *s >= 'A' && *s <= 'Z')) return false;
+    for (; *s; s++)
+        if (!(*s >= 'a' && *s <= 'z') && !(*s >= '0' && *s <= '9') &&
+            *s != '_' && !(field_name ? (*s >= 'A' && *s <= 'Z') : (*s == '.' || *s == '-'))) return false;
+    return true;
+}
+static bool pin_valid(json_object *pin)
+{
+    const char *digest = string(field(pin, "digest"));
+    return identifier(string(field(pin, "toolId")), false) &&
+        integer(field(pin, "toolVersion"), 1, INT_MAX) > 0 &&
+        digest && strlen(digest) == 64 && strspn(digest, "0123456789abcdef") == 64;
+}
+static bool same_pin(json_object *a, json_object *b)
+{
+    return equals(field(a, "toolId"), string(field(b, "toolId"))) &&
+        integer(field(a, "toolVersion"), 1, INT_MAX) == integer(field(b, "toolVersion"), 1, INT_MAX) &&
+        equals(field(a, "digest"), string(field(b, "digest")));
+}
 bool agent_tool_scope_valid(json_object *scope)
 {
-    return json_object_is_type(scope, json_type_object) &&
-        json_object_object_length(scope) == 3 &&
-        equals(field(scope, "mode"), "readOnly") &&
-        equals(field(scope, "toolId"), AGENT_TOOL_ID) &&
-        integer(field(scope, "toolVersion"), 1, 1) == 1;
+    json_object *pins = field(scope, "capabilities");
+    if (!json_object_is_type(scope, json_type_object) || json_object_object_length(scope) != 2 ||
+        !equals(field(scope, "mode"), "readOnly") || !json_object_is_type(pins, json_type_array)) return false;
+    size_t n = json_object_array_length(pins);
+    if (!n || n > 8) return false;
+    for (size_t i = 0; i < n; i++) {
+        json_object *pin = json_object_array_get_idx(pins, i);
+        if (!pin_valid(pin) || json_object_object_length(pin) != 3) return false;
+        for (size_t j = 0; j < i; j++) if (same_pin(pin, json_object_array_get_idx(pins, j))) return false;
+    }
+    return true;
 }
-
-json_object *agent_tool_schema(void)
+static bool schema_valid(json_object *schema)
 {
-    return json_tokener_parse("[{\"type\":\"function\",\"function\":{"
-        "\"name\":\"" AGENT_TOOL_NAME "\","
-        "\"description\":\"Count UTF-8 bytes, Unicode code points and LF-delimited lines in supplied text. Read-only; no external access.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},"
-        "\"required\":[\"text\"],\"additionalProperties\":false}}}]");
+    if (!json_object_is_type(schema, json_type_object) || json_object_object_length(schema) > 8) return false;
+    json_object_object_foreach(schema, key, kind) {
+        if (!identifier(key, true) || !(equals(kind, "string") || equals(kind, "integer") || equals(kind, "boolean"))) return false;
+    }
+    return true;
+}
+static bool values_valid(json_object *schema, json_object *values)
+{
+    if (!json_object_is_type(values, json_type_object) ||
+        json_object_object_length(values) != json_object_object_length(schema)) return false;
+    json_object_object_foreach(schema, key, kind) {
+        json_object *v = field(values, key);
+        if (equals(kind, "string")) {
+            const char *s = string(v);
+            if (!s || strlen(s) > 4096) return false;
+        } else if (equals(kind, "integer")) {
+            if (!json_object_is_type(v, json_type_int) || json_object_get_int64(v) < INT_MIN ||
+                json_object_get_int64(v) > INT_MAX) return false;
+        } else if (!json_object_is_type(v, json_type_boolean)) return false;
+    }
+    return true;
+}
+static bool catalog_valid(json_object *root)
+{
+    json_object *caps = field(root, "capabilities");
+    if (!root || json_object_object_length(root) != 2 || integer(field(root, "protocolVersion"), 2, 2) != 2 ||
+        !json_object_is_type(caps, json_type_array) || json_object_array_length(caps) > 8) return false;
+    for (size_t i = 0; i < json_object_array_length(caps); i++) {
+        json_object *cap = json_object_array_get_idx(caps, i);
+        const char *desc = string(field(cap, "description"));
+        if (!pin_valid(cap) || json_object_object_length(cap) != 7 || !desc || !*desc || strlen(desc) > 256 ||
+            !equals(field(cap, "capabilityClass"), "read_only") || !schema_valid(field(cap, "inputSchema")) ||
+            !schema_valid(field(cap, "resultSchema"))) return false;
+        for (size_t j = 0; j < i; j++) if (same_pin(cap, json_object_array_get_idx(caps, j))) return false;
+    }
+    return true;
+}
+static json_object *discover(const ptr_config *config, int64_t deadline, const atomic_bool *cancelled)
+{
+    char *body = NULL;
+    if (ptr_registry_fetch(config, deadline, cancelled, &body) != PTR_OK) return NULL;
+    json_object *root = agent_tool_parse(body, strlen(body));
+    free(body);
+    if (!catalog_valid(root)) { json_object_put(root); return NULL; }
+    return root;
+}
+void agent_tools_catalog_http(http_s *h)
+{
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&busy)) { http_send_error(h, 503); return; }
+    ptr_config config;
+    json_object *catalog = NULL;
+    if (ptr_config_init(&config) == PTR_OK) catalog = discover(&config, ptr_mono_ms() + 1000, NULL);
+    if (catalog) {
+        const char *body = json_object_to_json_string_ext(catalog, JSON_C_TO_STRING_PLAIN);
+        http_set_header(h, HTTP_HEADER_CONTENT_TYPE, http_mimetype_find("json", 4));
+        http_send_body(h, (char *)body, strlen(body));
+    } else http_send_error(h, 503);
+    json_object_put(catalog);
+    atomic_flag_clear(&busy);
+}
+static json_object *select_caps(json_object *scope, json_object *root)
+{
+    json_object *pins = field(scope, "capabilities"), *caps = field(root, "capabilities");
+    json_object *selected = json_object_new_array();
+    for (size_t i = 0; i < json_object_array_length(pins); i++) {
+        json_object *pin = json_object_array_get_idx(pins, i), *match = NULL;
+        for (size_t j = 0; j < json_object_array_length(caps); j++) {
+            json_object *cap = json_object_array_get_idx(caps, j);
+            if (same_pin(pin, cap)) { match = cap; break; }
+        }
+        if (!match) { json_object_put(selected); return NULL; }
+        json_object_array_add(selected, json_object_get(match));
+    }
+    return selected;
+}
+static void alias_for(size_t i, char alias[24]) { snprintf(alias, 24, "ptr_tool_%u", (unsigned)i + 1); }
+static json_object *schemas(json_object *selected)
+{
+    json_object *tools = json_object_new_array();
+    for (size_t i = 0; i < json_object_array_length(selected); i++) {
+        json_object *cap = json_object_array_get_idx(selected, i), *schema = field(cap, "inputSchema");
+        json_object *tool = json_object_new_object(), *fn = json_object_new_object();
+        json_object *params = json_object_new_object(), *properties = json_object_new_object(), *required = json_object_new_array();
+        char alias[24]; alias_for(i, alias);
+        json_object_object_add(tool, "type", json_object_new_string("function"));
+        json_object_object_add(tool, "function", fn);
+        json_object_object_add(fn, "name", json_object_new_string(alias));
+        json_object_object_add(fn, "description", json_object_get(field(cap, "description")));
+        json_object_object_add(fn, "parameters", params);
+        json_object_object_add(params, "type", json_object_new_string("object"));
+        json_object_object_add(params, "properties", properties);
+        json_object_object_add(params, "required", required);
+        json_object_object_add(params, "additionalProperties", json_object_new_boolean(false));
+        json_object_object_foreach(schema, key, kind) {
+            json_object *prop = json_object_new_object();
+            json_object_object_add(prop, "type", json_object_get(kind));
+            json_object_object_add(properties, key, prop);
+            json_object_array_add(required, json_object_new_string(key));
+        }
+        json_object_array_add(tools, tool);
+    }
+    return tools;
 }
 
 /* json-c validates syntax first. Walk the valid JSON lexemes to reject
@@ -146,10 +271,10 @@ json_object *agent_tool_parse(const char *data, size_t length)
     return value;
 }
 
-int agent_tool_proposal(json_object *response, const char **text, size_t *length)
+int agent_tool_proposal(json_object *response, json_object *selected, json_object **entry, json_object **arguments, char alias[24])
 {
-    *text = NULL;
-    *length = 0;
+    *entry = NULL;
+    *arguments = NULL;
     json_object *message = field(response, "message");
     if (has(response, "tool_calls") || !equals(field(message, "role"), "assistant") ||
         has(message, "tools")) return -1;
@@ -164,15 +289,18 @@ int agent_tool_proposal(json_object *response, const char **text, size_t *length
         json_object_object_length(call) != (has(call, "type") ? 2 : 1) ||
         (has(call, "type") && !equals(field(call, "type"), "function")) ||
         json_object_object_length(fn) != (has(fn, "index") ? 3 : 2) ||
-        (has(fn, "index") && integer(field(fn, "index"), 0, 0) != 0) ||
-        !equals(field(fn, "name"), AGENT_TOOL_NAME)) return -1;
+        (has(fn, "index") && integer(field(fn, "index"), 0, 0) != 0)) return -1;
     json_object *args = field(fn, "arguments");
-    if (!json_object_is_type(args, json_type_object) || json_object_object_length(args) != 1) return -1;
-    const char *s = string(field(args, "text"));
-    if (!s || strlen(s) > PTR_FIXTURE_TEXT_MAX) return -1;
-    *text = s;
-    *length = strlen(s);
-    return 1;
+    for (size_t i = 0; i < json_object_array_length(selected); i++) {
+        alias_for(i, alias);
+        if (!equals(field(fn, "name"), alias)) continue;
+        json_object *cap = json_object_array_get_idx(selected, i);
+        if (!values_valid(field(cap, "inputSchema"), args)) return -1;
+        *entry = cap;
+        *arguments = args;
+        return 1;
+    }
+    return -1;
 }
 
 typedef struct {
@@ -282,26 +410,50 @@ static bool emit(turn_state *turn, const char *event, json_object *data)
             .data = {.data = (char *)body, .len = strlen(body)}) == 0;
 }
 
-static json_object *counts(ptr_stats stats)
+static void copy_pin(json_object *out, json_object *entry)
 {
-    json_object *result = json_object_new_object();
-    json_object_object_add(result, "utf8Bytes", json_object_new_int64(stats.utf8_bytes));
-    json_object_object_add(result, "codePoints", json_object_new_int64(stats.code_points));
-    json_object_object_add(result, "lineCount", json_object_new_int64(stats.line_count));
-    return result;
+    json_object_object_add(out, "toolId", json_object_get(field(entry, "toolId")));
+    json_object_object_add(out, "toolVersion", json_object_get(field(entry, "toolVersion")));
+    json_object_object_add(out, "digest", json_object_get(field(entry, "digest")));
 }
-
-static bool tool_event(turn_state *turn, int index, const char *status, json_object *result)
+static bool tool_event(turn_state *turn, json_object *entry, int index, const char *status, json_object *result)
 {
     json_object *event = json_object_new_object();
-    json_object_object_add(event, "toolId", json_object_new_string(AGENT_TOOL_ID));
-    json_object_object_add(event, "toolVersion", json_object_new_int(1));
+    copy_pin(event, entry);
     json_object_object_add(event, "call", json_object_new_int(index));
     json_object_object_add(event, "status", json_object_new_string(status));
     if (result) json_object_object_add(event, "result", json_object_get(result));
     bool ok = emit(turn, "tool-status", event);
     json_object_put(event);
     return ok;
+}
+static ptr_status invoke(const ptr_config *config, json_object *entry, json_object *args,
+    const char *id, const char *correlation, int64_t deadline, const atomic_bool *cancelled, json_object **result)
+{
+    *result = NULL;
+    json_object *request = json_object_new_object();
+    copy_pin(request, entry);
+    json_object_object_add(request, "protocolVersion", json_object_new_int(2));
+    json_object_object_add(request, "requestId", json_object_new_string(id));
+    json_object_object_add(request, "correlationId", json_object_new_string(correlation));
+    json_object_object_add(request, "deadlineUnixMs", json_object_new_int64(ptr_registry_deadline(config, deadline)));
+    json_object_object_add(request, "arguments", json_object_get(args));
+    char *body = NULL;
+    ptr_status status = ptr_registry_invoke(config, json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN), deadline, cancelled, &body);
+    json_object_put(request);
+    if (status != PTR_OK) return status;
+    json_object *reply = agent_tool_parse(body, strlen(body));
+    free(body);
+    json_object *value = field(reply, "result");
+    if (!reply || json_object_object_length(reply) != 9 || !pin_valid(reply) || !same_pin(entry, reply) ||
+        integer(field(reply, "protocolVersion"), 2, 2) != 2 ||
+        !equals(field(reply, "requestId"), id) || !equals(field(reply, "correlationId"), correlation) ||
+        !equals(field(reply, "status"), "ok") || !has(reply, "errorCode") || field(reply, "errorCode") ||
+        !values_valid(field(entry, "resultSchema"), value) ||
+        strlen(json_object_to_json_string_ext(value, JSON_C_TO_STRING_PLAIN)) > 2048) status = PTR_PROTOCOL_ERROR;
+    else *result = json_object_get(value);
+    json_object_put(reply);
+    return status;
 }
 
 static bool fits(json_object *request, int ctx, int remaining)
@@ -312,14 +464,12 @@ static bool fits(json_object *request, int ctx, int remaining)
 }
 
 /* Retain only the validated call, never arbitrary model fields or reasoning. */
-static void append_call(json_object *messages, const char *text, size_t length)
+static void append_call(json_object *messages, const char *alias, json_object *args)
 {
     json_object *assistant = json_object_new_object(), *calls = json_object_new_array();
     json_object *call = json_object_new_object(), *fn = json_object_new_object();
-    json_object *args = json_object_new_object();
-    json_object_object_add(args, "text", json_object_new_string_len(text, (int)length));
-    json_object_object_add(fn, "name", json_object_new_string(AGENT_TOOL_NAME));
-    json_object_object_add(fn, "arguments", args);
+    json_object_object_add(fn, "name", json_object_new_string(alias));
+    json_object_object_add(fn, "arguments", json_object_get(args));
     json_object_object_add(call, "function", fn);
     json_object_array_add(calls, call);
     json_object_object_add(assistant, "role", json_object_new_string("assistant"));
@@ -328,11 +478,11 @@ static void append_call(json_object *messages, const char *text, size_t length)
     json_object_array_add(messages, assistant);
 }
 
-static void append_result(json_object *messages, json_object *result)
+static void append_result(json_object *messages, const char *alias, json_object *result)
 {
     json_object *message = json_object_new_object();
     json_object_object_add(message, "role", json_object_new_string("tool"));
-    json_object_object_add(message, "tool_name", json_object_new_string(AGENT_TOOL_NAME));
+    json_object_object_add(message, "tool_name", json_object_new_string(alias));
     json_object_object_add(message, "content", json_object_new_string(
         json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN)));
     json_object_array_add(messages, message);
@@ -341,7 +491,7 @@ static void append_result(json_object *messages, json_object *result)
 bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
 {
     bool ok = false;
-    json_object *request = agent_tool_parse(prepared, strlen(prepared)), *response = NULL;
+    json_object *request = agent_tool_parse(prepared, strlen(prepared)), *response = NULL, *catalog = NULL, *selected = NULL;
     json_object *options = field(request, "options"), *messages = field(request, "messages");
     int ctx = integer(field(options, "num_ctx"), 2048, 32768);
     int remaining = integer(field(options, "num_predict"), 128, 8192), evaluated = 0;
@@ -357,8 +507,13 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         ptr_config_init(&config) != PTR_OK || !uuid(correlation) ||
         pthread_create(&watcher, NULL, watch_disconnect, &turn) != 0) goto cleanup;
 
-    ptr_status status = ptr_discover(&config, deadline, &turn.cancelled);
-    if (status != PTR_OK) goto stop;
+    ptr_status status;
+    json_object *scope = field(request, "_ptrScope");
+    if (!agent_tool_scope_valid(scope)) goto stop;
+    catalog = discover(&config, deadline, &turn.cancelled);
+    if (!catalog || !(selected = select_caps(scope, catalog))) goto stop;
+    json_object_object_del(request, "_ptrScope");
+    json_object_object_add(request, "tools", schemas(selected));
 
     for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS; calls++) {
         if (remaining < 1 || atomic_load(&turn.cancelled) || ptr_mono_ms() >= deadline) break;
@@ -375,9 +530,9 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         if (used < 0) break;
         remaining -= used;
         evaluated += used;
-        const char *text = NULL;
-        size_t length = 0;
-        int proposal = agent_tool_proposal(response, &text, &length);
+        json_object *entry = NULL, *args = NULL;
+        char alias[24];
+        int proposal = agent_tool_proposal(response, selected, &entry, &args, alias);
         if (proposal < 0) break;
         if (!proposal) {
             const char *answer = string(field(field(response, "message"), "content"));
@@ -395,27 +550,25 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             break;
         }
         if (calls == AGENT_TOOL_MAX_CALLS || remaining < 128) break;
-        append_call(messages, text, length);
+        append_call(messages, alias, args);
         /* Reserve room for maximum result and message wrapper before dispatch. */
-        if (!fits(request, ctx, remaining + 256)) break;
+        if (!fits(request, ctx, remaining + 2304)) break;
         char id[PTR_ID_SIZE];
-        if (!uuid(id) || !tool_event(&turn, calls + 1, "running", NULL)) break;
-        ptr_stats stats;
-        status = ptr_execute_fixture(&config, id, correlation, text, length,
-            deadline, &turn.cancelled, &stats);
+        if (!uuid(id) || !tool_event(&turn, entry, calls + 1, "running", NULL)) break;
+        json_object *result = NULL;
+        status = invoke(&config, entry, args, id, correlation, deadline, &turn.cancelled, &result);
         if (status != PTR_OK) {
             /* No retry. Independent bounded cancellation after ambiguous transport failure. */
             if (status == PTR_TIMEOUT || status == PTR_CANCELLED || status == PTR_TRANSPORT) {
                 int64_t cancel_now = ptr_mono_ms();
                 if (cancel_now >= 0) (void)ptr_cancel(&config, id, cancel_now + 1000, NULL);
             }
-            (void)tool_event(&turn, calls + 1, "failed", NULL);
+            (void)tool_event(&turn, entry, calls + 1, "failed", NULL);
             log_warn("M3 tool invocation failed: %s", ptr_status_name(status));
             break;
         }
-        json_object *result = counts(stats);
-        append_result(messages, result);
-        bool sent = tool_event(&turn, calls + 1, "completed", result);
+        append_result(messages, alias, result);
+        bool sent = tool_event(&turn, entry, calls + 1, "completed", result);
         json_object_put(result);
         json_object_put(response);
         response = NULL;
@@ -427,5 +580,7 @@ stop:
 cleanup:
     json_object_put(response);
     json_object_put(request);
+    json_object_put(selected);
+    json_object_put(catalog);
     return ok;
 }

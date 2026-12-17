@@ -41,4 +41,7 @@ ptr_status ptr_execute_fixture(const ptr_config *, const char *request_id,
 ptr_status ptr_cancel(const ptr_config *, const char *request_id,
                       int64_t deadline_mono_ms, const atomic_bool *cancelled);
 const char *ptr_status_name(ptr_status);
+ptr_status ptr_registry_fetch(const ptr_config *, int64_t, const atomic_bool *, char **);
+ptr_status ptr_registry_invoke(const ptr_config *, const char *, int64_t, const atomic_bool *, char **);
+int64_t ptr_registry_deadline(const ptr_config *, int64_t);
 #endif

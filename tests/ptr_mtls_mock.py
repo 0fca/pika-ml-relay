@@ -49,6 +49,12 @@ def main():
                 self.wfile.write(body)
 
             def do_GET(self):
+                if self.path == "/internal/v2/capabilities":
+                    return self.respond(dict(protocolVersion=2, capabilities=[
+                        dict(toolId="fixture.text_stats", toolVersion=1, digest="a"*64,
+                             capabilityClass="read_only", description="Count text",
+                             inputSchema={"text":"string"},
+                             resultSchema={"utf8Bytes":"integer","codePoints":"integer","lineCount":"integer"})]))
                 assert self.path == "/internal/v1/capabilities"
                 if self.server.bad == "duplicate":
                     return self.respond(None, b'{"protocolVersion":1,"protocolVersion":1}')
@@ -67,7 +73,7 @@ def main():
                     assert not body
                     return self.respond(dict(protocolVersion=1,
                         requestId=self.path.split("/")[-2], accepted=True))
-                assert self.path == "/internal/v1/execute"
+                assert self.path in ("/internal/v1/execute", "/internal/v2/execute")
                 self.server.executions += 1
                 q = json.loads(body)
                 assert q["arguments"]["text"] == "Ł😀\n"
@@ -76,8 +82,11 @@ def main():
                     "correlationId", "toolId", "toolVersion")}
                 response.update(status="ok", errorCode=None, retryable=False,
                                 result=dict(utf8Bytes=7, codePoints=3, lineCount=2))
+                if q["protocolVersion"] == 2:
+                    response["digest"] = q["digest"]
+                    del response["retryable"]
                 if self.server.bad == "wrong_result":
-                    response["result"]["codePoints"] = 4
+                    response["result"]["codePoints"] = "invalid" if q["protocolVersion"] == 2 else 4
                 if self.server.bad == "wrong_id":
                     response["requestId"] = "11111111-1111-1111-1111-111111111111"
                 self.respond(response)
@@ -145,7 +154,7 @@ def main():
                         assert q["stream"] is False
                         assert q["think"] is False
                         self.server.rounds += 1
-                        tool = {"name": "fixture_text_stats_v1",
+                        tool = {"name": "ptr_tool_1",
                                 "arguments": {"text": "Ł😀\n"}}
                         if self.server.scenario == "unknown":
                             tool["name"] = "unapproved"
@@ -156,7 +165,7 @@ def main():
                                        "tool_calls": [{"function": tool}]}
                         else:
                             reply = q["messages"][-1]
-                            assert reply["role"] == "tool" and reply["tool_name"] == "fixture_text_stats_v1"
+                            assert reply["role"] == "tool" and reply["tool_name"] == "ptr_tool_1"
                             assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
                             assert q["options"]["num_predict"] == 1014
                             message = {"role": "assistant", "content": "Verified answer"}
