@@ -1,0 +1,29 @@
+name: PMR PTR adapter
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Dockerfile"
+      - "makefile"
+      - ".github/workflows/ptr-adapter.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build current PMR image with operator driver
+        run: docker build -t pmr-ptr-ci .
+      - name: Test PTR transport and existing structured execution
+        run: |
+          docker run --rm --network none \
+            -v "$PWD:/src:ro" \
+            --entrypoint /bin/sh pmr-ptr-ci -ec '
+              cp -a /src /tmp/pmr-ci
+              cd /tmp/pmr-ci
+              make test/ptr test/execution-structured
+            '
