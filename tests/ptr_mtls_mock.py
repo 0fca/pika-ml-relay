@@ -68,6 +68,7 @@ def main():
                     return self.respond(dict(protocolVersion=1,
                         requestId=self.path.split("/")[-2], accepted=True))
                 assert self.path == "/internal/v1/execute"
+                self.server.executions += 1
                 q = json.loads(body)
                 assert q["arguments"]["text"] == "Ł😀\n"
                 assert q["toolId"] == "fixture.text_stats"
@@ -83,6 +84,7 @@ def main():
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.bad = None
+        server.executions = 0
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_mode = ssl.CERT_REQUIRED
@@ -131,6 +133,65 @@ def main():
             assert "transport" in invoke(False, PMR_PTR_CLIENT_KEY=str(p / "server.key"))
             assert "disabled" in invoke(False, PMR_PTR_ENABLED="false")
             print("Mock mTLS: success + malformed/oversize/mismatch/credential/disabled negatives passed")
+
+            if len(sys.argv) > 2:
+                class Ollama(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *_):
+                        pass
+
+                    def do_POST(self):
+                        assert self.path == "/api/chat"
+                        q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                        assert q["stream"] is False
+                        assert q["think"] is False
+                        self.server.rounds += 1
+                        tool = {"name": "fixture_text_stats_v1",
+                                "arguments": {"text": "Ł😀\n"}}
+                        if self.server.scenario == "unknown":
+                            tool["name"] = "unapproved"
+                        if self.server.scenario == "extra":
+                            tool["arguments"]["url"] = "https://invalid.example"
+                        if self.server.rounds == 1 or self.server.scenario == "limit":
+                            message = {"role": "assistant", "content": "",
+                                       "tool_calls": [{"function": tool}]}
+                        else:
+                            reply = q["messages"][-1]
+                            assert reply["role"] == "tool" and reply["tool_name"] == "fixture_text_stats_v1"
+                            assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
+                            assert q["options"]["num_predict"] == 1014
+                            message = {"role": "assistant", "content": "Verified answer"}
+                        result = json.dumps(dict(message=message, done=True, done_reason="stop",
+                                                 eval_count=10)).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(result)))
+                        self.end_headers()
+                        self.wfile.write(result)
+
+                ollama = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ollama)
+                thread = threading.Thread(target=ollama.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    for scenario, expected, calls in (("normal", True, 1),
+                        ("unknown", False, 0), ("extra", False, 0), ("limit", False, 3),
+                        ("wrong_result", False, 1)):
+                        ollama.scenario = scenario
+                        ollama.rounds = 0
+                        server.executions = 0
+                        server.bad = "wrong_result" if scenario == "wrong_result" else None
+                        proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
+                            env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"},
+                            capture_output=True, text=True, timeout=15)
+                        assert (proc.returncode == 0) == expected, (scenario, proc.stdout, proc.stderr)
+                        assert server.executions == calls, (scenario, server.executions)
+                        assert ("usermessage-chk" in proc.stdout) == expected, (scenario, proc.stdout)
+                        if expected:
+                            assert '"status":"completed"' in proc.stdout
+                            assert "Verified answer" in proc.stdout
+                    print("Mock M3.2 loop: success, unknown tool, extra arguments, call budget and invalid result passed")
+                finally:
+                    ollama.shutdown()
+                    ollama.server_close()
+                    thread.join()
         finally:
             server.shutdown()
             server.server_close()

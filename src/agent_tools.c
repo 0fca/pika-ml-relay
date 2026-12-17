@@ -229,7 +229,12 @@ static json_object *infer(json_object *request, turn_state *turn, int64_t deadli
     const char *body = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
     if (!body) goto cleanup;
 #define SET(option, value) if (curl_easy_setopt(curl, option, value) != CURLE_OK) goto cleanup
+#ifdef PMR_AGENT_TEST
+    /* Only the separately compiled test driver may select its loopback mock. */
+    SET(CURLOPT_URL, getenv("PMR_TEST_OLLAMA_URL"));
+#else
     SET(CURLOPT_URL, OLLAMA_CHAT_ENDPOINT);
+#endif
     SET(CURLOPT_HTTPHEADER, headers);
     SET(CURLOPT_POSTFIELDS, body);
     SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(body));

@@ -109,3 +109,23 @@ boundary: there is no local dispatch path, even if a record is fragmented.
 The /chat/execute M3.2 tool authorization and dispatch loop is not implemented
 by this removal. PTR errors never invoke local tools. Python in the image is
 retained only for operator diagnostics and the existing health check.
+
+## M3.2 candidate
+
+The authenticated Execution V1 envelope accepts exactly one optional toolScope:
+mode readOnly, toolId fixture.text_stats, toolVersion 1. The API owns caller,
+agent revision and registry approval; PMR independently validates the exact
+fixed capability and model arguments. The ordinary and NoteAsk routes never
+advertise tools. Sequential calls only, maximum three calls and four model
+rounds; one shared monotonic deadline and cumulative eval_count/output budget.
+No partial model output or failed tool data is delivered as an answer. Tool
+status events provide fixed identifiers and validated numeric counts only.
+The concise tool-capable mode uses ordinary prose, not the NoteAsk citation
+schema; evidence remains separately reported. Model round responses are bounded
+at 64 KiB. No retries; cancel known IDs on ambiguous disconnect/transport failure.
+The test-only Ollama endpoint override is excluded from production compilation.
+
+Deploy PMR first, then the Chat M3.2 candidate only after remaining M3.1 live
+negative and isolation acceptance. The API's exact approval mapping is described
+in pika-chat docs/m3.2-readonly-tools.md. No actual Swarm or Ollama acceptance
+is claimed by CI mock tests.

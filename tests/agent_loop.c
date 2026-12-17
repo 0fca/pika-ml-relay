@@ -1,0 +1,29 @@
+#include "../src/agent_tools.h"
+#include <curl/curl.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#undef http_sse_write
+int http_sse_write(http_sse_s *sse, struct http_sse_write_args args)
+{
+    (void)sse;
+    printf("%.*s %.*s\n", (int)args.event.len, args.event.data,
+        (int)args.data.len, args.data.data);
+    fflush(stdout);
+    return 0;
+}
+intptr_t http_sse2uuid(http_sse_s *sse) { (void)sse; return 1; }
+
+int main(void)
+{
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 2;
+    json_object *request = json_tokener_parse(
+        "{\"model\":\"mock\",\"stream\":false,\"think\":false,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"Count text\"}],"
+        "\"options\":{\"num_ctx\":8192,\"num_predict\":1024}}");
+    json_object_object_add(request, "tools", agent_tool_schema());
+    bool ok = agent_tools_run(json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN), NULL, 10000);
+    json_object_put(request);
+    curl_global_cleanup();
+    return ok ? 0 : 1;
+}
