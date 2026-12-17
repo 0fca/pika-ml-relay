@@ -11,12 +11,9 @@ cancel a known request ID via ptr_cancel. Never retry ambiguous dispatch.
 ## Deploy
 Use deploy/pmr-stack.yaml with an existing application overlay (reachable
 Ollama and providers), existing backend execution secret, and test-only
-PTR client credentials. Test credentials must not be accessible to untrusted
-legacy tool execution. Existing PMR runs as root and has legacy local tool
-execution: a root child can read its mounted secrets. Do not mount production
-PTR credentials alongside untrusted legacy scripts; separate/confine those
-workloads before enabling ordinary agents. Do not use the test stack as a
-claim of production security.
+PTR client credentials. PMR no longer downloads or executes local tools. Do not mount old script
+directories or share tools with PTR. M3.1 still uses test-only credentials;
+this is not a claim of production security.
 
 Keep PMR_PTR_ENABLED=false for baseline tests. The adapter is linked into PMR
 but is deliberately not dispatched from inference; only ptr-smoke calls it:
@@ -97,5 +94,18 @@ acknowledgement. It does not exercise active cancellation, capacity or kernel
 confinement. Python syntax checked; live execution pending operator output.
 
 M3.2 remains behind acceptance and an explicit caller/agent tool policy.
-Legacy root tools must not share production PTR credentials. No frontend or
-agent-facing changes in M3.1.
+No frontend or agent-facing changes in M3.1.
+
+## M3 migration: no local execution fallback
+
+Operator confirmed that the Swarm deployment intentionally does not mount old
+script directories. PMR removes local download, subprocess execution, memory
+script dispatch and tool-result follow-up code. Ordinary inference is preserved;
+/chat/message rejects X-Tool, nonempty tool definitions/calls and tool-role
+messages with HTTP 400. Empty/null tool metadata is stripped; the historical
+X-Memory header has no effect. Unexpected complete tool responses are rejected
+on inference-only routes. The old raw SSE parser is not itself a security
+boundary: there is no local dispatch path, even if a record is fragmented.
+The /chat/execute M3.2 tool authorization and dispatch loop is not implemented
+by this removal. PTR errors never invoke local tools. Python in the image is
+retained only for operator diagnostics and the existing health check.

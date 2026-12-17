@@ -18,12 +18,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build current PMR image with operator driver
         run: docker build -t pmr-ptr-ci .
-      - name: Test PTR transport and existing structured execution
+      - name: Test PTR transport, tool-free inference and structured execution
         run: |
           docker run --rm --network none \
             -v "$PWD:/src:ro" \
             --entrypoint /bin/sh pmr-ptr-ci -ec '
               cp -a /src /tmp/pmr-ci
               cd /tmp/pmr-ci
-              make test/ptr test/execution-structured
+              make test/ptr test/plain-request test/execution-structured
             '

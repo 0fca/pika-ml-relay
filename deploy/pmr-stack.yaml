@@ -12,9 +12,9 @@
 #   docker secret create pmr_execution_secret /secure/path/to/existing-secret
 # Do not store plaintext secrets in this manifest or Portainer variables.
 #
-# Use test-only PTR credentials. Existing legacy root tools can read secrets.
-# PTR adapter is not yet implemented in the current main PMR image. Keep the
-# feature disabled until deploying and verifying the adapter-compatible image.
+# Use test-only PTR credentials during M3.1 acceptance. Local tool execution
+# was removed from PMR; PTR availability does not enable model dispatch.
+# Deploy the adapter-compatible image before enabling PTR.
 # No host-published port: use pmr:3000 on the shared application overlay.
 # Current Ollama endpoint is compile-time in src/relay_client.h; ensure it
 # remains reachable from the chosen node via the application network.
@@ -24,9 +24,8 @@ version: "3.8"
 services:
   pmr:
     image: "${PMR_IMAGE:?Set PMR_IMAGE to your PMR image}"
-    # Retain the current image's root UID and writable runtime directories
-    # until legacy tool/download migration is complete. Do not copy PTR's
-    # read-only/nonroot policy blindly into this legacy PMR deployment.
+    # Retain current image UID for ordinary PMR operation; separate hardening
+    # of PMR itself is outside this migration.
     working_dir: /app
     # Current PMR reads the execution secret from getenv(), not a *_FILE
     # variable. Import it only in the container; preserve Dockerfile flags.
@@ -56,7 +55,7 @@ services:
       PMR_PROVIDER_CA_FILE: "${PMR_PROVIDER_CA_FILE:-}"
       PMR_PROVIDER_CLIENT_CERT: "${PMR_PROVIDER_CLIENT_CERT:-}"
       PMR_PROVIDER_CLIENT_KEY: "${PMR_PROVIDER_CLIENT_KEY:-}"
-      # Planned PTR adapter contract (ignored by the current PMR binary).
+      # PTR adapter configuration.
       PMR_PTR_ENABLED: "${PMR_PTR_ENABLED:-false}"
       PMR_PTR_URL: "https://ptr:8443"
       PMR_PTR_CA_FILE: /run/secrets/pmr_ptr_ca
@@ -84,8 +83,7 @@ services:
       ptr_internal: {}
     volumes:
       - pmr_logs:/app/log
-      # Preserve existing approved tool/python/config mounts if deployment
-      # relies on them. Do not mount over /app or share tools with PTR.
+      # Do not mount tools or Python script directories in PMR.
     # No published ports by default. If Chat API cannot join pmr_app, plan a
     # restricted ingress separately; do not expose this service publicly.
     deploy:

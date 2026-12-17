@@ -867,3 +867,10 @@ test/ptr: | create_tree
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror src/ptr_client.c tests/ptr_smoke.c -lcurl -o $(TMP_ROOT)/ptr-smoke
 	$(TMP_ROOT)/ptr_unit
 	python3 tests/ptr_mtls_mock.py $(TMP_ROOT)/ptr-smoke
+
+.PHONY: test/plain-request
+test/plain-request: | create_tree
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror src/plain_request.c tests/plain_request.c -ljson-c -o $(TMP_ROOT)/plain_request_test
+	$(TMP_ROOT)/plain_request_test
+	! grep -RE 'execute_tool_argv|execute_model_tool|download_tool|apnd_toolsec2req|posix_spawnp|memory\.py' src
+	! grep -E '/app/(tools|python)' Dockerfile
