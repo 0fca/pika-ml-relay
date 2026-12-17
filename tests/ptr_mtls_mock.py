@@ -54,7 +54,9 @@ def main():
                         dict(toolId="fixture.text_stats", toolVersion=1, digest="a"*64,
                              capabilityClass="read_only", description="Count text",
                              inputSchema={"text":"string"},
-                             resultSchema={"utf8Bytes":"integer","codePoints":"integer","lineCount":"integer"})]))
+                             resultSchema={"utf8Bytes":"integer","codePoints":"integer","lineCount":"integer"}),
+                        dict(toolId="fixture.text_reverse", toolVersion=1, digest=("0" if self.server.bad == "stale" else "b")*64,
+                             capabilityClass="read_only", description="Reverse text", inputSchema={"text":"string"}, resultSchema={"reversed":"string"})]))
                 assert self.path == "/internal/v1/capabilities"
                 if self.server.bad == "duplicate":
                     return self.respond(None, b'{"protocolVersion":1,"protocolVersion":1}')
@@ -77,7 +79,7 @@ def main():
                 self.server.executions += 1
                 q = json.loads(body)
                 assert q["arguments"]["text"] == "Ł😀\n"
-                assert q["toolId"] == "fixture.text_stats"
+                assert q["toolId"] in ("fixture.text_stats", "fixture.text_reverse")
                 response = {k: q[k] for k in ("protocolVersion", "requestId",
                     "correlationId", "toolId", "toolVersion")}
                 response.update(status="ok", errorCode=None, retryable=False,
@@ -85,6 +87,8 @@ def main():
                 if q["protocolVersion"] == 2:
                     response["digest"] = q["digest"]
                     del response["retryable"]
+                    if q["toolId"] == "fixture.text_reverse":
+                        response["result"] = {"reversed": "\n😀Ł"}
                 if self.server.bad == "wrong_result":
                     response["result"]["codePoints"] = "invalid" if q["protocolVersion"] == 2 else 4
                 if self.server.bad == "wrong_id":
@@ -160,14 +164,22 @@ def main():
                             tool["name"] = "unapproved"
                         if self.server.scenario == "extra":
                             tool["arguments"]["url"] = "https://invalid.example"
-                        if self.server.rounds == 1 or self.server.scenario == "limit":
+                        if self.server.scenario == "multi" and self.server.rounds == 2:
+                            tool["name"] = "ptr_tool_2"
+                        if self.server.rounds == 1 or self.server.scenario == "limit" or (self.server.scenario == "multi" and self.server.rounds == 2):
                             message = {"role": "assistant", "content": "",
                                        "tool_calls": [{"function": tool}]}
                         else:
                             reply = q["messages"][-1]
-                            assert reply["role"] == "tool" and reply["tool_name"] == "ptr_tool_1"
-                            assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
-                            assert q["options"]["num_predict"] == 1014
+                            assert reply["role"] == "tool"
+                            if self.server.scenario == "multi":
+                                assert reply["tool_name"] == "ptr_tool_2"
+                                assert json.loads(reply["content"]) == {"reversed": "\n😀Ł"}
+                                assert q["options"]["num_predict"] == 1004
+                            else:
+                                assert reply["tool_name"] == "ptr_tool_1"
+                                assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
+                                assert q["options"]["num_predict"] == 1014
                             message = {"role": "assistant", "content": "Verified answer"}
                         result = json.dumps(dict(message=message, done=True, done_reason="stop",
                                                  eval_count=10)).encode()
@@ -180,13 +192,13 @@ def main():
                 thread = threading.Thread(target=ollama.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    for scenario, expected, calls in (("normal", True, 1),
+                    for scenario, expected, calls in (("normal", True, 1), ("multi", True, 2), ("stale", False, 0),
                         ("unknown", False, 0), ("extra", False, 0), ("limit", False, 3),
                         ("wrong_result", False, 1)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
-                        server.bad = "wrong_result" if scenario == "wrong_result" else None
+                        server.bad = scenario if scenario in ("wrong_result", "stale") else None
                         proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
                             env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"},
                             capture_output=True, text=True, timeout=15)
