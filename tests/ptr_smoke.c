@@ -2,6 +2,7 @@
 #include "../src/ptr_client.h"
 #include <curl/curl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/random.h>
 
 static bool new_id(char out[PTR_ID_SIZE])
@@ -23,6 +24,17 @@ int main(void)
     const char *stage="config";
     char id[PTR_ID_SIZE], correlation[PTR_ID_SIZE];
     if (s!=PTR_OK) goto done;
+    if (getenv("PMR_TEST_PUBLICATION")) {
+        char *reply = NULL;
+        long code = 0;
+        stage = "publication";
+        s = ptr_registry_publish(&cfg, "{\"artifact\":\"cHJpbnQoMSk=\"}",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ptr_mono_ms() + cfg.request_ms, &code, &reply);
+        if (s == PTR_OK && code != 200) s = PTR_REJECTED;
+        free(reply);
+        goto done;
+    }
     stage="ids";
     if (!new_id(id)||!new_id(correlation)) { s=PTR_TRANSPORT; goto done; }
     stage="discovery";

@@ -71,6 +71,10 @@ def main():
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/internal/v2/publications":
+                    assert self.headers["X-PTR-Publication-Secret"] == "a"*64
+                    assert json.loads(body) == {"artifact": "cHJpbnQoMSk="}
+                    return self.respond({"toolId": "test.publish", "toolVersion": 1, "digest": "b"*64})
                 if self.path.endswith("/cancel"):
                     assert not body
                     return self.respond(dict(protocolVersion=1,
@@ -120,6 +124,7 @@ def main():
                 return proc.stderr
 
             invoke(True)
+            assert 'publication: ok' in invoke(True, PMR_TEST_PUBLICATION='true')
             for bad in ("duplicate", "overflow", "wrong_result", "wrong_id"):
                 server.bad = bad
                 assert "protocol_error" in invoke(False)
