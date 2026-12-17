@@ -859,3 +859,11 @@ vars:
 	@echo "LINKER_LIBS_EXT: $(LINKER_LIBS_EXT)"
 	@echo ""
 	@echo "LINKER_FLAGS: $(LINKER_FLAGS)"
+
+# M3.1 fixture-only PTR adapter checks (TLS loopback mock, not real sandbox).
+.PHONY: test/ptr
+test/ptr: | create_tree
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/ptr_unit.c -lcurl -o $(TMP_ROOT)/ptr_unit
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror src/ptr_client.c tests/ptr_smoke.c -lcurl -o $(TMP_ROOT)/ptr-smoke
+	$(TMP_ROOT)/ptr_unit
+	python3 tests/ptr_mtls_mock.py $(TMP_ROOT)/ptr-smoke
