@@ -1,4 +1,5 @@
 #include "main.h"
+#include "ptr_client.h"
 
 #define DEFAULT_AWAIT_MS 10
 #define DEFAULT_TIMEOUT DEFAULT_AWAIT_MS * 10
@@ -126,6 +127,28 @@ void initialize_log()
   free(fname);
 }
 
+/* Only a bounded, authenticated discovery probe. It does not expose a tool
+ * to agents or dispatch an execution. PTR failure must not stop PMR. */
+static void check_ptr_startup(void)
+{
+  ptr_config config;
+  ptr_status status = ptr_config_init(&config);
+  if (status == PTR_DISABLED) {
+    log_info("PTR startup: disabled");
+    return;
+  }
+  if (status == PTR_OK) {
+    int64_t now = ptr_mono_ms();
+    status = now < 0 ? PTR_TIMEOUT :
+      ptr_discover(&config, now + config.request_ms, NULL);
+  }
+  if (status == PTR_OK) {
+    log_info("PTR startup: authenticated fixture capability verified; operator-only execution");
+  } else {
+    log_warn("PTR startup: %s; ordinary inference remains enabled", ptr_status_name(status));
+  }
+}
+
 int main(int argc, char const *argv[])
 {
   /* accept command line arguments and setup default values, see "cli.c" */
@@ -138,6 +161,7 @@ int main(int argc, char const *argv[])
     return 1;
   }
 
+  check_ptr_startup();
   initialize_redis();
 
   /* initialize HTTP service, see "http_service.h" */
