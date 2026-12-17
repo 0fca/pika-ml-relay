@@ -58,3 +58,44 @@ benchmark and regression acceptance remain operator/CI work.
 Rollback: keep PMR_PTR_ENABLED=false and use previous known-good PMR image;
 remove PTR client secrets/network from ordinary deployment until appropriate.
 No migration, no state changes, no merge/deploy performed by this change.
+
+## 2026-12-17 operator verification
+
+Operator confirmed ordinary Workspace chat working after Swarm migration.
+Operator ran the C fixture driver inside deployed PMR with PTR enabled and
+reported exactly:
+
+```text
+PTR smoke cancel: ok
+fixture: bytes=7 codePoints=3 lines=2
+```
+
+This confirms positive live discovery, mTLS, execution, exact typed result and
+terminal cancellation acknowledgement. Deployed image digests have not been
+reported; live negative cases, active cancel/disconnect, resource/load checks
+and legacy isolation are not yet accepted. CI run 50046160083 built PMR image
+and passed PTR unit/mock mTLS; structured execution test could not link
+OPENSSL_cleanse. Added missing -lcrypto to that existing test target.
+
+When enabled, PMR's startup now performs bounded authenticated discovery and
+logs a classified readiness result. Failure does not prevent legacy inference;
+no model tools are advertised or dispatched. Do not equate this diagnostic
+with live authorization or continued readiness.
+
+Additional operator-only live protocol test (no inference, synthetic data):
+
+    docker exec CONTAINER_ID python3 /app/tests/ptr_acceptance.py
+
+Or from the feature branch checkout on the PMR host, even before rebuilding:
+
+    docker exec -i CONTAINER_ID python3 - < tests/ptr_acceptance.py
+
+This includes missing client certificate, mismatched server hostname, five
+contract vectors plus the boundary, malformed/oversize requests, unknown
+version/tool, duplicate ID, expired/excessive deadline and cancellation
+acknowledgement. It does not exercise active cancellation, capacity or kernel
+confinement. Python syntax checked; live execution pending operator output.
+
+M3.2 remains behind acceptance and an explicit caller/agent tool policy.
+Legacy root tools must not share production PTR credentials. No frontend or
+agent-facing changes in M3.1.
