@@ -9,6 +9,7 @@
 #define AGENT_TOOL_MAX_CALLS 3
 
 bool agent_tool_scope_valid(json_object *scope);
+bool agent_tool_catalog_valid(json_object *root);
 void agent_tools_catalog_http(http_s *h);
 /* Strict JSON, including duplicate-key rejection. Caller owns the result. */
 json_object *agent_tool_parse(const char *data, size_t length);

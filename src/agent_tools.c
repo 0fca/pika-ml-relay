@@ -106,11 +106,18 @@ static bool values_valid(json_object *schema, json_object *values)
     }
     return true;
 }
-static bool catalog_valid(json_object *root)
+bool agent_tool_catalog_valid(json_object *root)
 {
     json_object *caps = field(root, "capabilities");
-    if (!root || json_object_object_length(root) != 2 || integer(field(root, "protocolVersion"), 2, 2) != 2 ||
+    if (!root || integer(field(root, "protocolVersion"), 2, 2) != 2 ||
         !json_object_is_type(caps, json_type_array) || json_object_array_length(caps) > 8) return false;
+    json_object *engines = field(root, "engines");
+    if (json_object_object_length(root) == 3) {
+        if (!json_object_is_type(engines, json_type_array)) return false;
+        size_t count = json_object_array_length(engines);
+        if (count < 1 || count > 2 || !equals(json_object_array_get_idx(engines, 0), "python") ||
+            (count == 2 && !equals(json_object_array_get_idx(engines, 1), "topaz"))) return false;
+    } else if (json_object_object_length(root) != 2 || engines) return false;
     for (size_t i = 0; i < json_object_array_length(caps); i++) {
         json_object *cap = json_object_array_get_idx(caps, i);
         const char *desc = string(field(cap, "description"));
@@ -127,7 +134,7 @@ static json_object *discover(const ptr_config *config, int64_t deadline, const a
     if (ptr_registry_fetch(config, deadline, cancelled, &body) != PTR_OK) return NULL;
     json_object *root = agent_tool_parse(body, strlen(body));
     free(body);
-    if (!catalog_valid(root)) { json_object_put(root); return NULL; }
+    if (!agent_tool_catalog_valid(root)) { json_object_put(root); return NULL; }
     return root;
 }
 void agent_tools_catalog_http(http_s *h)

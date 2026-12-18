@@ -21,6 +21,15 @@ static void proposal(const char *body, int expected)
 
 int main(void)
 {
+    json_object *catalog = json_tokener_parse("{\"protocolVersion\":2,\"capabilities\":[]}");
+    check(agent_tool_catalog_valid(catalog), "legacy catalog");
+    json_object_put(catalog);
+    catalog = json_tokener_parse("{\"protocolVersion\":2,\"capabilities\":[],\"engines\":[\"python\",\"topaz\"]}");
+    check(agent_tool_catalog_valid(catalog), "verified Topaz catalog");
+    json_object_put(catalog);
+    catalog = json_tokener_parse("{\"protocolVersion\":2,\"capabilities\":[],\"engines\":[\"python\",\"native\"]}");
+    check(!agent_tool_catalog_valid(catalog), "unrecognized engine rejected");
+    json_object_put(catalog);
     const char *scope = "{\"mode\":\"readOnly\",\"capabilities\":[{\"toolId\":\"fixture.text_stats\",\"toolVersion\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}";
     json_object *root = agent_tool_parse(scope, strlen(scope));
     check(agent_tool_scope_valid(root), "approved exact scope");
