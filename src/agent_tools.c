@@ -156,10 +156,18 @@ bool agent_tool_catalog_valid(json_object *root)
 static json_object *discover(const ptr_config *config, int64_t deadline, const atomic_bool *cancelled)
 {
     char *body = NULL;
-    if (ptr_registry_fetch(config, deadline, cancelled, &body) != PTR_OK) return NULL;
+    ptr_status status = ptr_registry_fetch(config, deadline, cancelled, &body);
+    if (status != PTR_OK) {
+        log_warn("M3 PTR discovery failed: status=%s", ptr_status_name(status));
+        return NULL;
+    }
     json_object *root = agent_tool_parse(body, strlen(body));
     free(body);
-    if (!agent_tool_catalog_valid(root)) { json_object_put(root); return NULL; }
+    if (!agent_tool_catalog_valid(root)) {
+        log_warn("M3 PTR discovery failed: invalid_catalog");
+        json_object_put(root);
+        return NULL;
+    }
     return root;
 }
 void agent_tools_catalog_http(http_s *h)
@@ -303,36 +311,50 @@ json_object *agent_tool_parse(const char *data, size_t length)
     return value;
 }
 
-int agent_tool_proposal(json_object *response, json_object *selected, json_object **entry, json_object **arguments, char alias[24])
+static int proposal_checked(json_object *response, json_object *selected, json_object **entry,
+    json_object **arguments, char alias[24], const char **reason)
 {
     *entry = NULL;
     *arguments = NULL;
+    *reason = "proposal_message";
     json_object *message = field(response, "message");
     if (has(response, "tool_calls") || !equals(field(message, "role"), "assistant") ||
         has(message, "tools")) return -1;
     if (!has(message, "tool_calls")) return 0;
     json_object *calls = field(message, "tool_calls");
+    *reason = "proposal_calls_type";
     if (!json_object_is_type(calls, json_type_array)) return -1;
     size_t count = json_object_array_length(calls);
     if (count == 0) return 0;
+    *reason = "proposal_call_count";
     if (count != 1) return -1;
     json_object *call = json_object_array_get_idx(calls, 0), *fn = field(call, "function");
+    *reason = "proposal_call_shape";
     if (!json_object_is_type(call, json_type_object) || !json_object_is_type(fn, json_type_object) ||
         json_object_object_length(call) != (has(call, "type") ? 2 : 1) ||
         (has(call, "type") && !equals(field(call, "type"), "function")) ||
         json_object_object_length(fn) != (has(fn, "index") ? 3 : 2) ||
         (has(fn, "index") && integer(field(fn, "index"), 0, 0) != 0)) return -1;
     json_object *args = field(fn, "arguments");
+    *reason = "proposal_unknown_alias";
     for (size_t i = 0; i < json_object_array_length(selected); i++) {
         alias_for(i, alias);
         if (!equals(field(fn, "name"), alias)) continue;
         json_object *cap = json_object_array_get_idx(selected, i);
+        *reason = "proposal_arguments";
         if (!values_valid(field(cap, "inputSchema"), args)) return -1;
         *entry = cap;
         *arguments = args;
         return 1;
     }
     return -1;
+}
+
+int agent_tool_proposal(json_object *response, json_object *selected, json_object **entry,
+    json_object **arguments, char alias[24])
+{
+    const char *reason = NULL;
+    return proposal_checked(response, selected, entry, arguments, alias, &reason);
 }
 
 typedef struct {
@@ -410,10 +432,13 @@ static json_object *infer(json_object *request, turn_state *turn, int64_t deadli
     SET(CURLOPT_TIMEOUT_MS, (long)(deadline - now));
 #undef SET
     long status = 0;
-    if (curl_easy_perform(curl) == CURLE_OK &&
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK &&
-        status == 200 && !atomic_load(&turn->cancelled))
+    CURLcode transfer = curl_easy_perform(curl);
+    CURLcode info = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (transfer == CURLE_OK && info == CURLE_OK && status == 200 && !atomic_load(&turn->cancelled))
         result = agent_tool_parse(buffer->data, buffer->used);
+    if (!result)
+        log_warn("M3 model response rejected: curl=%d http=%ld bytes=%zu cancelled=%d",
+            (int)transfer, status, buffer->used, atomic_load(&turn->cancelled));
 cleanup:
     if (curl) curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
@@ -523,53 +548,88 @@ static void append_result(json_object *messages, const char *alias, json_object 
 bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
 {
     bool ok = false;
+    const char *reason = "invalid_prepared_request";
+    int round = 0, dispatched = 0;
     json_object *request = agent_tool_parse(prepared, strlen(prepared)), *response = NULL, *catalog = NULL, *selected = NULL;
     json_object *options = field(request, "options"), *messages = field(request, "messages");
     int ctx = integer(field(options, "num_ctx"), 2048, 32768);
     int remaining = integer(field(options, "num_predict"), 128, 8192), evaluated = 0;
     int64_t now = ptr_mono_ms(), deadline = now + remaining_ms;
     ptr_config config;
-    char correlation[PTR_ID_SIZE];
+    char correlation[PTR_ID_SIZE] = {0};
     turn_state turn = {.sse = sse};
     atomic_init(&turn.cancelled, false);
     atomic_init(&turn.finished, false);
     pthread_t watcher;
     if (!request || ctx < 0 || remaining < 0 || now < 0 || remaining_ms <= 0 ||
-        !json_object_is_type(messages, json_type_array) ||
-        ptr_config_init(&config) != PTR_OK || !uuid(correlation) ||
-        pthread_create(&watcher, NULL, watch_disconnect, &turn) != 0) goto cleanup;
+        !json_object_is_type(messages, json_type_array)) goto cleanup;
+    reason = "ptr_config";
+    ptr_status config_status = ptr_config_init(&config);
+    if (config_status != PTR_OK) {
+        log_warn("M3 PTR configuration rejected: status=%s", ptr_status_name(config_status));
+        goto cleanup;
+    }
+    reason = "correlation_id";
+    if (!uuid(correlation)) goto cleanup;
+    reason = "disconnect_watcher";
+    if (pthread_create(&watcher, NULL, watch_disconnect, &turn) != 0) goto cleanup;
 
     ptr_status status;
     json_object *scope = field(request, "_ptrScope");
+    reason = "scope_validation";
     if (!agent_tool_scope_valid(scope)) goto stop;
+    reason = "ptr_discovery";
     catalog = discover(&config, deadline, &turn.cancelled);
-    if (!catalog || !(selected = select_caps(scope, catalog))) goto stop;
+    if (!catalog) goto stop;
+    reason = "capability_pin_mismatch";
+    if (!(selected = select_caps(scope, catalog))) goto stop;
     json_object_object_del(request, "_ptrScope");
     json_object_object_add(request, "tools", schemas(selected));
 
     for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS; calls++) {
-        if (remaining < 1 || atomic_load(&turn.cancelled) || ptr_mono_ms() >= deadline) break;
+        round = calls + 1;
+        reason = "output_budget_exhausted";
+        if (remaining < 1) break;
+        reason = "cancelled";
+        if (atomic_load(&turn.cancelled)) break;
+        reason = "deadline";
+        if (ptr_mono_ms() >= deadline) break;
         json_object_object_add(options, "num_predict", json_object_new_int(remaining));
         /* No fourth capability is advertised. A fourth proposal is still rejected. */
         if (calls == AGENT_TOOL_MAX_CALLS) json_object_object_del(request, "tools");
+        reason = calls == 0 ? "initial_context_budget" : "followup_context_budget";
         if (!fits(request, ctx, remaining)) break;
+        reason = "model_exchange";
         response = infer(request, &turn, deadline);
-        if (!response || has(response, "error") ||
-            !json_object_is_type(field(response, "done"), json_type_boolean) ||
-            !json_object_get_boolean(field(response, "done")) ||
-            !equals(field(response, "done_reason"), "stop")) break;
+        if (!response) break;
+        reason = "model_error";
+        if (has(response, "error")) break;
+        reason = "model_not_done";
+        if (!json_object_is_type(field(response, "done"), json_type_boolean) ||
+            !json_object_get_boolean(field(response, "done"))) break;
+        json_object *done_reason = field(response, "done_reason");
+        if (!equals(done_reason, "stop")) {
+            reason = equals(done_reason, "length") ? "model_output_limit" :
+                equals(done_reason, "tool_calls") ? "model_tool_calls_done_reason" :
+                !done_reason ? "model_missing_done_reason" : "model_other_done_reason";
+            break;
+        }
+        reason = "model_eval_count";
         int used = integer(field(response, "eval_count"), 1, remaining);
         if (used < 0) break;
         remaining -= used;
         evaluated += used;
         json_object *entry = NULL, *args = NULL;
         char alias[24];
-        int proposal = agent_tool_proposal(response, selected, &entry, &args, alias);
+        int proposal = proposal_checked(response, selected, &entry, &args, alias, &reason);
         if (proposal < 0) break;
         if (!proposal) {
             const char *answer = string(field(field(response, "message"), "content"));
             const char *thinking = string(field(field(response, "message"), "thinking"));
-            if (!answer || !*answer || (thinking && *thinking)) break;
+            reason = "model_empty_answer";
+            if (!answer || !*answer) break;
+            reason = "model_unexpected_thinking";
+            if (thinking && *thinking) break;
             json_object *frame = json_object_new_object(), *message = json_object_new_object();
             json_object_object_add(message, "role", json_object_new_string("assistant"));
             json_object_object_add(message, "content", json_object_new_string(answer));
@@ -577,16 +637,25 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             json_object_object_add(frame, "done", json_object_new_boolean(true));
             json_object_object_add(frame, "done_reason", json_object_new_string("stop"));
             json_object_object_add(frame, "eval_count", json_object_new_int(evaluated));
+            reason = "answer_event";
             ok = emit(&turn, "usermessage-chk", frame);
             json_object_put(frame);
             break;
         }
-        if (calls == AGENT_TOOL_MAX_CALLS || remaining < 128) break;
+        reason = "tool_call_limit";
+        if (calls == AGENT_TOOL_MAX_CALLS) break;
+        reason = "tool_followup_output_budget";
+        if (remaining < 128) break;
         append_call(messages, alias, args);
         /* Reserve room for maximum result and message wrapper before dispatch. */
+        reason = "tool_result_context_budget";
         if (!fits(request, ctx, remaining + 2304)) break;
         char id[PTR_ID_SIZE];
+        reason = "tool_running_event";
         if (!uuid(id) || !tool_event(&turn, entry, calls + 1, "running", NULL)) break;
+        dispatched++;
+        log_info("M3 tool dispatch: correlation=%s call=%d", correlation, dispatched);
+        reason = "ptr_invocation";
         json_object *result = NULL;
         status = invoke(&config, entry, args, id, correlation, deadline, &turn.cancelled, &result);
         if (status != PTR_OK) {
@@ -604,12 +673,19 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         json_object_put(result);
         json_object_put(response);
         response = NULL;
+        reason = "tool_completed_event";
         if (!sent) break;
     }
 stop:
     atomic_store(&turn.finished, true);
     pthread_join(watcher, NULL);
 cleanup:
+    if (!ok) {
+        const char *serialized = request ? json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN) : NULL;
+        log_warn("M3 tool turn failed: stage=%s correlation=%s round=%d dispatched=%d context=%d remaining_output=%d request_bytes=%zu",
+            reason, correlation[0] ? correlation : "-", round, dispatched, ctx, remaining,
+            serialized ? strlen(serialized) : 0);
+    }
     json_object_put(response);
     json_object_put(request);
     json_object_put(selected);

@@ -163,6 +163,13 @@ def main():
                         assert q["stream"] is False
                         assert q["think"] is False
                         self.server.rounds += 1
+                        if self.server.scenario == "unsupported":
+                            result = json.dumps({"error": "private-model-error-sentinel"}).encode()
+                            self.send_response(400)
+                            self.send_header("Content-Length", str(len(result)))
+                            self.end_headers()
+                            self.wfile.write(result)
+                            return
                         tool = {"name": "ptr_tool_1",
                                 "arguments": {"text": "Ł😀\n"}}
                         if self.server.scenario == "unknown":
@@ -186,7 +193,8 @@ def main():
                                 assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
                                 assert q["options"]["num_predict"] == 1014
                             message = {"role": "assistant", "content": "Verified answer"}
-                        result = json.dumps(dict(message=message, done=True, done_reason="stop",
+                        result = json.dumps(dict(message=message, done=True,
+                                                 done_reason="length" if self.server.scenario == "length" else "stop",
                                                  eval_count=10)).encode()
                         self.send_response(200)
                         self.send_header("Content-Length", str(len(result)))
@@ -199,13 +207,14 @@ def main():
                 try:
                     for scenario, expected, calls in (("normal", True, 1), ("multi", True, 2), ("stale", False, 0),
                         ("unknown", False, 0), ("extra", False, 0), ("limit", False, 3),
-                        ("wrong_result", False, 1)):
+                        ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("small_context", False, 0)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
                         server.bad = scenario if scenario in ("wrong_result", "stale") else None
                         proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
-                            env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"},
+                            env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"} |
+                                ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}),
                             capture_output=True, text=True, timeout=15)
                         assert (proc.returncode == 0) == expected, (scenario, proc.stdout, proc.stderr)
                         assert server.executions == calls, (scenario, server.executions)
@@ -213,6 +222,21 @@ def main():
                         if expected:
                             assert '"status":"completed"' in proc.stdout
                             assert "Verified answer" in proc.stdout
+                        else:
+                            stages = {
+                                "stale": "capability_pin_mismatch",
+                                "unknown": "proposal_unknown_alias",
+                                "extra": "proposal_arguments",
+                                "limit": "tool_call_limit",
+                                "wrong_result": "ptr_invocation",
+                                "unsupported": "model_exchange",
+                                "length": "model_output_limit",
+                                "small_context": "tool_result_context_budget",
+                            }
+                            assert f"stage={stages[scenario]} " in proc.stderr, (scenario, proc.stderr)
+                            assert "private-model-error-sentinel" not in proc.stderr
+                            if scenario == "unsupported":
+                                assert "http=400" in proc.stderr
                     print("Mock M3.2 loop: success, unknown tool, extra arguments, call budget and invalid result passed")
                 finally:
                     ollama.shutdown()
