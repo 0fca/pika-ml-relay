@@ -106,18 +106,43 @@ static bool values_valid(json_object *schema, json_object *values)
     }
     return true;
 }
+static bool catalog_engines_valid(json_object *root)
+{
+    size_t fields = json_object_object_length(root);
+    json_object *engines = field(root, "engines");
+    json_object *statuses = field(root, "engineStatuses");
+    if (fields == 2) {
+        if (has(root, "engines") || has(root, "engineStatuses")) return false;
+    } else {
+        if ((fields != 3 && fields != 4) || !json_object_is_type(engines, json_type_array)) return false;
+        size_t count = json_object_array_length(engines);
+        if (count < 1 || count > 2 || !equals(json_object_array_get_idx(engines, 0), "python") ||
+            (count == 2 && !equals(json_object_array_get_idx(engines, 1), "topaz"))) return false;
+        if (fields == 3) {
+            if (has(root, "engineStatuses")) return false;
+        } else {
+            if (!json_object_is_type(statuses, json_type_array)) return false;
+            size_t installed = json_object_array_length(statuses);
+            if (installed < count || installed > 2) return false;
+            for (size_t i = 0; i < installed; i++) {
+                json_object *status = json_object_array_get_idx(statuses, i);
+                json_object *available = field(status, "available");
+                bool ready = i < count;
+                if (!json_object_is_type(status, json_type_object) || json_object_object_length(status) != 3 ||
+                    !equals(field(status, "engine"), i == 0 ? "python" : "topaz") ||
+                    !json_object_is_type(available, json_type_boolean) || json_object_get_boolean(available) != ready ||
+                    !equals(field(status, "reason"), ready ? "ready" : "probe_failed")) return false;
+            }
+        }
+    }
+    return true;
+}
 bool agent_tool_catalog_valid(json_object *root)
 {
     json_object *caps = field(root, "capabilities");
     if (!root || integer(field(root, "protocolVersion"), 2, 2) != 2 ||
         !json_object_is_type(caps, json_type_array) || json_object_array_length(caps) > 8) return false;
-    json_object *engines = field(root, "engines");
-    if (json_object_object_length(root) == 3) {
-        if (!json_object_is_type(engines, json_type_array)) return false;
-        size_t count = json_object_array_length(engines);
-        if (count < 1 || count > 2 || !equals(json_object_array_get_idx(engines, 0), "python") ||
-            (count == 2 && !equals(json_object_array_get_idx(engines, 1), "topaz"))) return false;
-    } else if (json_object_object_length(root) != 2 || engines) return false;
+    if (!catalog_engines_valid(root)) return false;
     for (size_t i = 0; i < json_object_array_length(caps); i++) {
         json_object *cap = json_object_array_get_idx(caps, i);
         const char *desc = string(field(cap, "description"));
