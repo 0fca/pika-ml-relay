@@ -94,54 +94,114 @@ static void on_chat_message(http_s *h) {
 static bool publication_authenticate(const char secret[65])
 {
   const char *path = getenv("PMR_PTR_PUBLICATION_SECRET_FILE");
-  if (!path || path[0] != '/') return false;
+  if (!path || path[0] != '/') {
+    log_warn("PTR publication rejected: stage=pmr_secret_config");
+    return false;
+  }
   FILE *file = fopen(path, "rb");
-  if (!file) return false;
+  if (!file) {
+    log_warn("PTR publication rejected: stage=pmr_secret_read");
+    return false;
+  }
   char expected[67] = {0};
   size_t len = fread(expected, 1, sizeof(expected), file);
   bool ok = !ferror(file) && (len == 64 || (len == 65 && expected[64] == '\n'));
   fclose(file);
-  ok = ok && CRYPTO_memcmp(expected, secret, 64) == 0;
+  if (!ok) {
+    log_warn("PTR publication rejected: stage=pmr_secret_format");
+  } else if (CRYPTO_memcmp(expected, secret, 64) != 0) {
+    log_warn("PTR publication rejected: stage=pmr_secret_mismatch");
+    ok = false;
+  }
   OPENSSL_cleanse(expected, sizeof(expected));
   return ok;
 }
+
 static void on_ptr_publish(http_s *h)
 {
   static atomic_flag busy = ATOMIC_FLAG_INIT;
-  if (!execution_authenticate(h)) { http_send_error(h, 403); return; }
-  if (compare_string(h->method, "POST") != 0) { http_send_error(h, 405); return; }
-  FIOBJ key = fiobj_str_new("x-ptr-publication-secret", 24);
+  if (!execution_authenticate(h)) {
+    log_warn("PTR publication rejected: stage=pmr_execution_auth");
+    http_send_error(h, 403);
+    return;
+  }
+  if (compare_string(h->method, "POST") != 0) {
+    http_send_error(h, 405);
+    return;
+  }
+  static const char header_name[] = "x-ptr-publication-secret";
+  FIOBJ key = fiobj_str_new(header_name, sizeof(header_name) - 1);
   FIOBJ value = fiobj_hash_get(h->headers, key);
   fiobj_free(key);
-  if (fiobj_type(value) != FIOBJ_T_STRING) { http_send_error(h, 403); return; }
+  if (fiobj_type(value) != FIOBJ_T_STRING) {
+    log_warn("PTR publication rejected: stage=pmr_publication_header");
+    http_send_error(h, 403);
+    return;
+  }
   fio_str_info_s header = fiobj_obj2cstr(value);
-  char secret[65];
-  if (header.len != 64) { http_send_error(h, 403); return; }
-  memcpy(secret, header.data, 64);
-  secret[64] = 0;
-  if (strspn(secret, "0123456789abcdef") != 64 || !publication_authenticate(secret)) {
+  char secret[65] = {0};
+  if (header.len != sizeof(secret) - 1) {
+    log_warn("PTR publication rejected: stage=pmr_publication_header_length");
+    http_send_error(h, 403);
+    return;
+  }
+  memcpy(secret, header.data, sizeof(secret) - 1);
+  if (strspn(secret, "0123456789abcdef") != sizeof(secret) - 1) {
+    log_warn("PTR publication rejected: stage=pmr_publication_header_format");
     OPENSSL_cleanse(secret, sizeof(secret));
-    http_send_error(h, 403); return;
+    http_send_error(h, 403);
+    return;
+  }
+  if (!publication_authenticate(secret)) {
+    OPENSSL_cleanse(secret, sizeof(secret));
+    http_send_error(h, 403);
+    return;
   }
   fio_str_info_s body = fiobj_obj2cstr(h->body);
   if (!body.data || !body.len || body.len > 128U * 1024U || memchr(body.data, 0, body.len)) {
-    http_send_error(h, 400); return;
+    log_warn("PTR publication rejected: stage=pmr_envelope");
+    OPENSSL_cleanse(secret, sizeof(secret));
+    http_send_error(h, body.len > 128U * 1024U ? 413 : 400);
+    return;
   }
-  if (atomic_flag_test_and_set(&busy)) { http_send_error(h, 429); return; }
+  if (atomic_flag_test_and_set(&busy)) {
+    log_warn("PTR publication rejected: stage=pmr_busy");
+    OPENSSL_cleanse(secret, sizeof(secret));
+    http_send_error(h, 429);
+    return;
+  }
+
   char *payload = strndup(body.data, body.len), *response = NULL;
   ptr_config config;
   long code = 0;
-  ptr_status status = PTR_UNAVAILABLE;
-  if (payload && ptr_config_init(&config) == PTR_OK)
+  ptr_status status = ptr_config_init(&config);
+  if (status != PTR_OK) {
+    log_warn("PTR publication unavailable: stage=pmr_ptr_config status=%s", ptr_status_name(status));
+  } else if (!payload) {
+    status = PTR_UNAVAILABLE;
+    log_warn("PTR publication unavailable: stage=pmr_allocation");
+  } else {
     status = ptr_registry_publish(&config, payload, secret, ptr_mono_ms() + 3000, &code, &response);
+    if (status != PTR_OK || code != 200)
+      log_warn("PTR publication failed: stage=ptr_exchange status=%s http=%ld", ptr_status_name(status), code);
+    else
+      log_info("PTR publication acknowledged: http=200");
+  }
   free(payload);
   OPENSSL_cleanse(secret, sizeof(secret));
+
   if (status == PTR_OK && code == 200) {
     http_set_header(h, HTTP_HEADER_CONTENT_TYPE, http_mimetype_find("json", 4));
     http_send_body(h, response, strlen(response));
-  } else if (status == PTR_OK && (code == 400 || code == 403 || code == 409 || code == 413 || code == 429)) {
+  } else if (status == PTR_OK && (code == 400 || code == 403 || code == 409 || code == 413 || code == 429 || code == 503 || code == 504)) {
     http_send_error(h, (size_t)code);
-  } else http_send_error(h, 503);
+  } else if (status == PTR_TIMEOUT) {
+    http_send_error(h, 504);
+  } else if (status == PTR_TRANSPORT || status == PTR_PROTOCOL_ERROR || status == PTR_OK) {
+    http_send_error(h, 502);
+  } else {
+    http_send_error(h, 503);
+  }
   free(response);
   atomic_flag_clear(&busy);
 }
