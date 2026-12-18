@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "main.h"
 #include "agent_tools.h"
+#include "agent_round.h"
 #include "ptr_client.h"
 
 #include <ctype.h>
@@ -9,8 +10,11 @@
 #include <pthread.h>
 #include <stdint.h>
 
-#define ROUND_BYTES (64U * 1024U)
 #define CONTEXT_RESERVE 512U
+#define FOLLOWUP_RESERVE 128
+#define RESULT_CONTEXT_RESERVE 4608
+#define RESULT_ENVELOPE_RESERVE 512
+#define MODEL_CALL_ID_LIMIT 128U
 
 static json_object *field(json_object *object, const char *key)
 {
@@ -311,6 +315,15 @@ json_object *agent_tool_parse(const char *data, size_t length)
     return value;
 }
 
+static bool model_call_id_valid(const char *id)
+{
+    if (!id || !*id || strlen(id) > MODEL_CALL_ID_LIMIT) return false;
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.')) return false;
+    return true;
+}
+
 static int proposal_checked(json_object *response, json_object *selected, json_object **entry,
     json_object **arguments, char alias[24], const char **reason)
 {
@@ -331,7 +344,8 @@ static int proposal_checked(json_object *response, json_object *selected, json_o
     json_object *call = json_object_array_get_idx(calls, 0), *fn = field(call, "function");
     *reason = "proposal_call_shape";
     if (!json_object_is_type(call, json_type_object) || !json_object_is_type(fn, json_type_object) ||
-        json_object_object_length(call) != (has(call, "type") ? 2 : 1) ||
+        json_object_object_length(call) != 1 + has(call, "type") + has(call, "id") ||
+        (has(call, "id") && !model_call_id_valid(string(field(call, "id")))) ||
         (has(call, "type") && !equals(field(call, "type"), "function")) ||
         json_object_object_length(fn) != (has(fn, "index") ? 3 : 2) ||
         (has(fn, "index") && integer(field(fn, "index"), 0, 0) != 0)) return -1;
@@ -376,19 +390,36 @@ static void *watch_disconnect(void *arg)
     return NULL;
 }
 
+static bool emit(turn_state *turn, const char *event, json_object *data);
+
 typedef struct {
-    char data[ROUND_BYTES + 1];
-    size_t used;
-} round_buffer;
+    CURL *curl;
+    agent_round *round;
+    size_t received;
+} round_transfer;
+
+static bool emit_thinking(void *context, const char *text)
+{
+    turn_state *turn = context;
+    json_object *frame = json_object_new_object(), *message = json_object_new_object();
+    json_object_object_add(message, "role", json_object_new_string("assistant"));
+    json_object_object_add(message, "thinking", json_object_new_string(text));
+    json_object_object_add(frame, "message", message);
+    json_object_object_add(frame, "done", json_object_new_boolean(false));
+    bool ok = emit(turn, "usermessage-chk", frame);
+    json_object_put(frame);
+    return ok;
+}
 
 static size_t receive(char *data, size_t size, size_t count, void *arg)
 {
-    round_buffer *buffer = arg;
+    round_transfer *transfer = arg;
     if (size && count > SIZE_MAX / size) return 0;
     size_t n = size * count;
-    if (n > ROUND_BYTES - buffer->used) return 0;
-    memcpy(buffer->data + buffer->used, data, n);
-    buffer->used += n;
+    long status = 0;
+    if (curl_easy_getinfo(transfer->curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
+        status != 200 || !agent_round_feed(transfer->round, data, n)) return 0;
+    transfer->received += n;
     return n;
 }
 
@@ -403,11 +434,12 @@ static json_object *infer(json_object *request, turn_state *turn, int64_t deadli
 {
     int64_t now = ptr_mono_ms();
     if (now < 0 || deadline <= now || atomic_load(&turn->cancelled)) return NULL;
-    round_buffer *buffer = calloc(1, sizeof(*buffer));
     CURL *curl = curl_easy_init();
+    bool thinking = json_object_get_boolean(field(request, "think"));
+    round_transfer buffer = {.curl = curl, .round = agent_round_new(thinking, emit_thinking, turn)};
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
     json_object *result = NULL;
-    if (!buffer || !curl || !headers) goto cleanup;
+    if (!buffer.round || !curl || !headers) goto cleanup;
     const char *body = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
     if (!body) goto cleanup;
 #define SET(option, value) if (curl_easy_setopt(curl, option, value) != CURLE_OK) goto cleanup
@@ -421,7 +453,7 @@ static json_object *infer(json_object *request, turn_state *turn, int64_t deadli
     SET(CURLOPT_POSTFIELDS, body);
     SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(body));
     SET(CURLOPT_WRITEFUNCTION, receive);
-    SET(CURLOPT_WRITEDATA, buffer);
+    SET(CURLOPT_WRITEDATA, &buffer);
     SET(CURLOPT_XFERINFOFUNCTION, progress);
     SET(CURLOPT_XFERINFODATA, turn);
     SET(CURLOPT_NOPROGRESS, 0L);
@@ -435,14 +467,14 @@ static json_object *infer(json_object *request, turn_state *turn, int64_t deadli
     CURLcode transfer = curl_easy_perform(curl);
     CURLcode info = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (transfer == CURLE_OK && info == CURLE_OK && status == 200 && !atomic_load(&turn->cancelled))
-        result = agent_tool_parse(buffer->data, buffer->used);
+        result = agent_round_finish(buffer.round);
     if (!result)
         log_warn("M3 model response rejected: curl=%d http=%ld bytes=%zu cancelled=%d",
-            (int)transfer, status, buffer->used, atomic_load(&turn->cancelled));
+            (int)transfer, status, buffer.received, atomic_load(&turn->cancelled));
 cleanup:
     if (curl) curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
-    free(buffer);
+    agent_round_free(buffer.round);
     return result;
 }
 
@@ -513,21 +545,36 @@ static ptr_status invoke(const ptr_config *config, json_object *entry, json_obje
     return status;
 }
 
-static bool fits(json_object *request, int ctx, int remaining)
+static int round_budget(json_object *request, int ctx, int remaining)
 {
-    const char *s = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
-    return s && ctx > remaining + (int)CONTEXT_RESERVE &&
-        strlen(s) <= (size_t)(ctx - remaining - CONTEXT_RESERVE);
+    const char *encoded = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
+    if (!encoded || strlen(encoded) >= (size_t)(ctx - CONTEXT_RESERVE)) return 0;
+    int available = ctx - (int)CONTEXT_RESERVE - (int)strlen(encoded);
+    return available < remaining ? available : remaining;
+}
+
+/* Results are flat and capped at 2048 encoded bytes. Numeric schemas
+ * have much smaller worst cases; string values may need double escaping
+ * when carried as the content of an Ollama tool message. */
+static int result_context_reserve(json_object *schema)
+{
+    int reserve = RESULT_ENVELOPE_RESERVE;
+    json_object_object_foreach(schema, key, kind) {
+        if (equals(kind, "string")) return RESULT_CONTEXT_RESERVE;
+        reserve += 2 * ((int)strlen(key) + 24);
+    }
+    return reserve;
 }
 
 /* Retain only the validated call, never arbitrary model fields or reasoning. */
-static void append_call(json_object *messages, const char *alias, json_object *args)
+static void append_call(json_object *messages, const char *alias, json_object *args, const char *model_id)
 {
     json_object *assistant = json_object_new_object(), *calls = json_object_new_array();
     json_object *call = json_object_new_object(), *fn = json_object_new_object();
     json_object_object_add(fn, "name", json_object_new_string(alias));
     json_object_object_add(fn, "arguments", json_object_get(args));
     json_object_object_add(call, "function", fn);
+    if (model_id) json_object_object_add(call, "id", json_object_new_string(model_id));
     json_object_array_add(calls, call);
     json_object_object_add(assistant, "role", json_object_new_string("assistant"));
     json_object_object_add(assistant, "content", json_object_new_string(""));
@@ -535,14 +582,25 @@ static void append_call(json_object *messages, const char *alias, json_object *a
     json_object_array_add(messages, assistant);
 }
 
-static void append_result(json_object *messages, const char *alias, json_object *result)
+static void append_result(json_object *messages, const char *alias, json_object *result, const char *model_id)
 {
     json_object *message = json_object_new_object();
     json_object_object_add(message, "role", json_object_new_string("tool"));
     json_object_object_add(message, "tool_name", json_object_new_string(alias));
+    if (model_id) json_object_object_add(message, "tool_call_id", json_object_new_string(model_id));
     json_object_object_add(message, "content", json_object_new_string(
         json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN)));
     json_object_array_add(messages, message);
+}
+
+static bool model_id_used(json_object *messages, const char *id)
+{
+    if (!id) return false;
+    for (size_t i = 0; i < json_object_array_length(messages); ++i) {
+        json_object *message = json_object_array_get_idx(messages, i);
+        if (equals(field(message, "tool_call_id"), id)) return true;
+    }
+    return false;
 }
 
 /* Some Ollama templates put a leading reasoning delimiter in content even
@@ -562,7 +620,7 @@ static const char *answer_without_think_prefix(const char *content)
     } else if (!strncmp(p, close, sizeof(close) - 1)) {
         p += sizeof(close) - 1;
     } else {
-        return *p ? content : NULL;
+        return *p && !strstr(p, close) ? content : NULL;
     }
 
     while (*p && isspace((unsigned char)*p)) ++p;
@@ -610,6 +668,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
     reason = "capability_pin_mismatch";
     if (!(selected = select_caps(scope, catalog))) goto stop;
     json_object_object_del(request, "_ptrScope");
+    json_object_object_add(request, "stream", json_object_new_boolean(true));
     json_object_object_add(request, "tools", schemas(selected));
 
     for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS; calls++) {
@@ -620,11 +679,16 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         if (atomic_load(&turn.cancelled)) break;
         reason = "deadline";
         if (ptr_mono_ms() >= deadline) break;
-        json_object_object_add(options, "num_predict", json_object_new_int(remaining));
+        /* Leave room for a final answer if this round proposes a tool. */
+        int available = calls < AGENT_TOOL_MAX_CALLS && remaining > FOLLOWUP_RESERVE ?
+            remaining - FOLLOWUP_RESERVE : remaining;
+        json_object_object_add(options, "num_predict", json_object_new_int(available));
         /* No fourth capability is advertised. A fourth proposal is still rejected. */
         if (calls == AGENT_TOOL_MAX_CALLS) json_object_object_del(request, "tools");
         reason = calls == 0 ? "initial_context_budget" : "followup_context_budget";
-        if (!fits(request, ctx, remaining)) break;
+        int round_limit = round_budget(request, ctx, available);
+        if (round_limit < 1) break;
+        json_object_object_add(options, "num_predict", json_object_new_int(round_limit));
         reason = "model_exchange";
         response = infer(request, &turn, deadline);
         if (!response) break;
@@ -641,7 +705,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             break;
         }
         reason = "model_eval_count";
-        int used = integer(field(response, "eval_count"), 1, remaining);
+        int used = integer(field(response, "eval_count"), 1, round_limit);
         if (used < 0) break;
         remaining -= used;
         evaluated += used;
@@ -651,11 +715,8 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         if (proposal < 0) break;
         if (!proposal) {
             const char *content = string(field(field(response, "message"), "content"));
-            const char *thinking = string(field(field(response, "message"), "thinking"));
             reason = "model_empty_answer";
             if (!content || !*content) break;
-            reason = "model_unexpected_thinking";
-            if (thinking && *thinking) break;
             reason = "model_invalid_answer_prefix";
             const char *answer = answer_without_think_prefix(content);
             if (!answer) break;
@@ -674,11 +735,17 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         reason = "tool_call_limit";
         if (calls == AGENT_TOOL_MAX_CALLS) break;
         reason = "tool_followup_output_budget";
-        if (remaining < 128) break;
-        append_call(messages, alias, args);
-        /* Reserve room for maximum result and message wrapper before dispatch. */
+        if (remaining < FOLLOWUP_RESERVE) break;
+        json_object *call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
+        const char *model_id = string(field(call, "id"));
+        reason = "proposal_duplicate_id";
+        if (model_id_used(messages, model_id)) break;
+        append_call(messages, alias, args, model_id);
+        /* Reserve the maximum escaped result and enough room for final inference.
+           Subsequent rounds recalculate their actual available context. */
         reason = "tool_result_context_budget";
-        if (!fits(request, ctx, remaining + 2304)) break;
+        int result_reserve = result_context_reserve(field(entry, "resultSchema")) + FOLLOWUP_RESERVE;
+        if (round_budget(request, ctx, result_reserve) < result_reserve) break;
         char id[PTR_ID_SIZE];
         reason = "tool_running_event";
         if (!uuid(id) || !tool_event(&turn, entry, calls + 1, "running", NULL)) break;
@@ -697,7 +764,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             log_warn("M3 tool invocation failed: %s", ptr_status_name(status));
             break;
         }
-        append_result(messages, alias, result);
+        append_result(messages, alias, result, model_id);
         bool sent = tool_event(&turn, entry, calls + 1, "completed", result);
         json_object_put(result);
         json_object_put(response);

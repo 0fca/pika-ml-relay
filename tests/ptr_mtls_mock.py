@@ -160,8 +160,8 @@ def main():
                     def do_POST(self):
                         assert self.path == "/api/chat"
                         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                        assert q["stream"] is False
-                        assert q["think"] is False
+                        assert q["stream"] is True
+                        assert q["think"] == (self.server.scenario in ("thinking", "thinking_truncated"))
                         self.server.rounds += 1
                         if self.server.scenario == "unsupported":
                             result = json.dumps({"error": "private-model-error-sentinel"}).encode()
@@ -176,22 +176,36 @@ def main():
                             tool["name"] = "unapproved"
                         if self.server.scenario == "extra":
                             tool["arguments"]["url"] = "https://invalid.example"
+                        if self.server.scenario == "small_context":
+                            tool["name"] = "ptr_tool_2"
                         if self.server.scenario == "multi" and self.server.rounds == 2:
                             tool["name"] = "ptr_tool_2"
-                        if self.server.rounds == 1 or self.server.scenario == "limit" or (self.server.scenario == "multi" and self.server.rounds == 2):
+                        if self.server.rounds == 1 or self.server.scenario in ("limit", "duplicate_id") or (self.server.scenario == "multi" and self.server.rounds == 2):
+                            call = {"function": tool}
+                            if self.server.scenario in ("id", "invalid_id", "duplicate_id", "thinking"):
+                                call["id"] = "bad/id" if self.server.scenario == "invalid_id" else "call_6mclrwsu"
+                                tool["index"] = 0
                             message = {"role": "assistant", "content": "",
-                                       "tool_calls": [{"function": tool}]}
+                                       "tool_calls": [call]}
+                            if self.server.scenario == "id":
+                                message["content"] = "private-reasoning-sentinel</think>\n"
+
                         else:
                             reply = q["messages"][-1]
                             assert reply["role"] == "tool"
                             if self.server.scenario == "multi":
                                 assert reply["tool_name"] == "ptr_tool_2"
                                 assert json.loads(reply["content"]) == {"reversed": "\n😀Ł"}
-                                assert q["options"]["num_predict"] == 1004
+                                assert q["options"]["num_predict"] == 876
                             else:
                                 assert reply["tool_name"] == "ptr_tool_1"
                                 assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
-                                assert q["options"]["num_predict"] == 1014
+                                assert q["options"]["num_predict"] == 886
+                            if self.server.scenario in ("id", "thinking"):
+                                assert reply["tool_call_id"] == "call_6mclrwsu"
+                                assert q["messages"][-2]["tool_calls"][0]["id"] == reply["tool_call_id"]
+                            else:
+                                assert "tool_call_id" not in reply
                             content = "Verified answer"
                             if self.server.scenario == "think_prefix":
                                 content = "<think>private-reasoning-sentinel</think>\n\n" + content
@@ -200,13 +214,22 @@ def main():
                             elif self.server.scenario == "think_unclosed":
                                 content = "<think>private-reasoning-sentinel"
                             message = {"role": "assistant", "content": content}
-                        result = json.dumps(dict(message=message, done=True,
-                                                 done_reason="length" if self.server.scenario == "length" else "stop",
-                                                 eval_count=10)).encode()
+                        records = []
+                        if self.server.scenario in ("thinking", "thinking_truncated", "unexpected_thinking"):
+                            records.append(dict(message={"role": "assistant", "thinking": "Typed thinking "}, done=False))
+                            records.append(dict(message={"role": "assistant", "thinking": "chunk"}, done=False))
+                        records.append(dict(message=message, done=False))
+                        if self.server.scenario not in ("truncated", "thinking_truncated"):
+                            records.append(dict(message={"role": "assistant", "content": ""}, done=True,
+                                done_reason="length" if self.server.scenario == "length" else "stop", eval_count=10))
+                        result = "".join(json.dumps(record) + "\n" for record in records).encode()
                         self.send_response(200)
+                        self.send_header("Content-Type", "application/x-ndjson")
                         self.send_header("Content-Length", str(len(result)))
                         self.end_headers()
-                        self.wfile.write(result)
+                        self.wfile.write(result[:17])
+                        self.wfile.flush()
+                        self.wfile.write(result[17:])
 
                 ollama = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ollama)
                 thread = threading.Thread(target=ollama.serve_forever, daemon=True)
@@ -215,18 +238,30 @@ def main():
                     for scenario, expected, calls in (("normal", True, 1), ("multi", True, 2), ("stale", False, 0),
                         ("unknown", False, 0), ("extra", False, 0), ("limit", False, 3),
                         ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("small_context", False, 0),
-                        ("think_prefix", True, 1), ("think_close", True, 1), ("think_unclosed", False, 1)):
+                        ("think_prefix", True, 1), ("think_close", True, 1), ("think_unclosed", False, 1),
+                        ("id", True, 1), ("invalid_id", False, 0), ("duplicate_id", False, 1),
+                        ("thinking", True, 1), ("thinking_truncated", False, 0), ("unexpected_thinking", False, 0),
+                        ("truncated", False, 0)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
                         server.bad = scenario if scenario in ("wrong_result", "stale") else None
                         proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
                             env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"} |
-                                ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}),
+                                ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}) |
+                                ({"PMR_TEST_THINKING": "1"} if scenario in ("thinking", "thinking_truncated") else {}),
                             capture_output=True, text=True, timeout=15)
                         assert (proc.returncode == 0) == expected, (scenario, proc.stdout, proc.stderr)
                         assert server.executions == calls, (scenario, server.executions)
-                        assert ("usermessage-chk" in proc.stdout) == expected, (scenario, proc.stdout)
+                        assert ('"done":true' in proc.stdout) == expected, (scenario, proc.stdout)
+                        if scenario in ("thinking", "thinking_truncated"):
+                            assert '"thinking":"Typed thinking "' in proc.stdout
+                            assert '"thinking":"chunk"' in proc.stdout
+                            assert "Typed thinking" not in proc.stderr
+                            if expected:
+                                assert proc.stdout.index('"thinking"') < proc.stdout.index('"status":"running"')
+                        else:
+                            assert '"thinking"' not in proc.stdout
                         assert "private-reasoning-sentinel" not in proc.stdout + proc.stderr
                         if expected:
                             assert '"status":"completed"' in proc.stdout
@@ -243,6 +278,11 @@ def main():
                                 "length": "model_output_limit",
                                 "small_context": "tool_result_context_budget",
                                 "think_unclosed": "model_invalid_answer_prefix",
+                                "invalid_id": "proposal_call_shape",
+                                "duplicate_id": "proposal_duplicate_id",
+                                "thinking_truncated": "model_exchange",
+                                "unexpected_thinking": "model_exchange",
+                                "truncated": "model_exchange",
                             }
                             assert f"stage={stages[scenario]} " in proc.stderr, (scenario, proc.stderr)
                             assert "private-model-error-sentinel" not in proc.stderr

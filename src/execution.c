@@ -283,7 +283,7 @@ static bool validate(json_object *root)
     if (!SHAPE(root, "version", "model", "systemPrompt", "question", "history", "knowledgeSources", "limits", "think", "responseProfile", "conversationContext", "toolScope") || !select_response_profile(root)) return false;
     json_object *tool_scope = NULL;
     if (json_object_object_get_ex(root, "toolScope", &tool_scope) &&
-        (!agent_tool_scope_valid(tool_scope) || flag(field(root, "think"), true))) return false;
+        !agent_tool_scope_valid(tool_scope)) return false;
     if (number(field(root, "version"), 1, 1) != 1 || !str(field(root, "model"), 1, 200) ||
         !str(field(root, "systemPrompt"), 0, 32000) || !str(field(root, "question"), 1, 6000)) return false;
     if (field(root, "think") && !flag(field(root, "think"), false) && !flag(field(root, "think"), true)) return false;
@@ -636,8 +636,9 @@ char *execution_prepare(const char *body, size_t length, http_sse_s *sse, long *
     long long retrieval_deadline = now_ms() + 1000LL * number(field(limits, "retrievalTimeoutSeconds"), 1, 60);
     int ctx = number(field(limits, "contextTokens"), 2048, 32768), predict = number(field(limits, "maxOutputTokens"), 128, 8192);
     const response_profile *profile = select_response_profile(root);
-    predict = effective_output_limit(profile, predict);
     *tool_mode = agent_tool_scope_valid(field(root, "toolScope"));
+    /* The configured tool-turn limit is shared by all reasoning and answer rounds. */
+    if (!*tool_mode) predict = effective_output_limit(profile, predict);
     *structured = !*tool_mode && count > 0 && !strcmp(profile->id, "concise");
     *source_count = 0;
     /* Reserve the largest possible generated schema before selecting evidence. */
@@ -765,7 +766,7 @@ char *execution_prepare(const char *body, size_t length, http_sse_s *sse, long *
     for (size_t i = first; i < json_object_array_length(history); i++) json_object_array_add(messages, json_object_get(json_object_array_get_idx(history, i)));
     json_object_array_add(messages, user);
     json_object_object_add(out, "model", json_object_get(field(root, "model")));
-    json_object_object_add(out, "stream", json_object_new_boolean(!*structured && !*tool_mode));
+    json_object_object_add(out, "stream", json_object_new_boolean(!*structured));
     json_object_object_add(out, "think", json_object_new_boolean(!*structured && flag(field(root, "think"), true)));
     if (*structured) json_object_object_add(out, "format", concise_schema(json_object_array_length(citations)));
     if (*tool_mode) json_object_object_add(out, "_ptrScope", json_object_get(field(root, "toolScope")));

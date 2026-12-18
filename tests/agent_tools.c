@@ -1,4 +1,5 @@
 #include "../src/agent_tools.h"
+#include "../src/agent_round.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,8 +20,49 @@ static void proposal(const char *body, int expected)
     json_object_put(root);
 }
 
+static bool thinking_sink(void *context, const char *text)
+{
+    size_t *bytes = context;
+    *bytes += strlen(text);
+    return true;
+}
+
+static void test_round_stream(void)
+{
+    size_t thinking = 0;
+    agent_round *round = agent_round_new(true, thinking_sink, &thinking);
+    const char *wire =
+        "{\"message\":{\"role\":\"assistant\",\"thinking\":\"first\"},\"done\":false}\n"
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"An\"},\"done\":false}\n"
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"swer\"},\"done\":false}\n"
+        "{\"message\":{\"role\":\"assistant\"},\"done\":true,\"done_reason\":\"stop\",\"eval_count\":8}\n";
+    for (size_t i = 0; i < strlen(wire); ++i)
+        check(agent_round_feed(round, wire + i, 1), "fragmented stream");
+    json_object *result = agent_round_finish(round);
+    check(thinking == 5 && result && strstr(json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN),
+        "\"content\":\"Answer\"") && !strstr(json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN), "first"),
+        "typed thinking kept out of answer");
+    json_object_put(result);
+    check(!agent_round_feed(round, wire, strlen(wire)), "records after terminal rejected");
+    agent_round_free(round);
+    round = agent_round_new(false, thinking_sink, &thinking);
+    check(!agent_round_feed(round, wire, strlen(wire)), "unexpected thinking rejected");
+    agent_round_free(round);
+    round = agent_round_new(false, thinking_sink, &thinking);
+    const char *incomplete = "{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n";
+    check(agent_round_feed(round, incomplete, strlen(incomplete)) && !agent_round_finish(round), "terminal required");
+    agent_round_free(round);
+}
+
 int main(void)
 {
+    const char *invalid_utf8[] = {
+        "{\"text\":\"\xc0\xaf\"}", "{\"text\":\"\xed\xa0\x80\"}",
+        "{\"text\":\"\xf4\x90\x80\x80\"}", "{\"text\":\"\xe2\x82\"}"
+    };
+    for (size_t i = 0; i < sizeof(invalid_utf8)/sizeof(invalid_utf8[0]); ++i)
+        check(!agent_tool_parse(invalid_utf8[i], strlen(invalid_utf8[i])), "invalid UTF-8 rejected");
+    test_round_stream();
     json_object *catalog = json_tokener_parse("{\"protocolVersion\":2,\"capabilities\":[]}");
     check(agent_tool_catalog_valid(catalog), "legacy catalog");
     json_object_put(catalog);
@@ -69,6 +111,9 @@ int main(void)
     proposal("{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"ptr_tool_1\",\"arguments\":{\"text\":true}}}]}}", -1);
     proposal("{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{},{}]}}", -1);
     proposal("{\"message\":{\"role\":\"assistant\",\"tool_calls\":null}}", -1);
+    proposal("{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_6mclrwsu\",\"function\":{\"index\":0,\"name\":\"ptr_tool_1\",\"arguments\":{\"text\":\"x\"}}}]}}", 1);
+    proposal("{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"bad/id\",\"function\":{\"index\":0,\"name\":\"ptr_tool_1\",\"arguments\":{\"text\":\"x\"}}}]}}", -1);
+    proposal("{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"\",\"function\":{\"index\":0,\"name\":\"ptr_tool_1\",\"arguments\":{\"text\":\"x\"}}}]}}", -1);
     puts("agent tool proposal checks: ok");
     return 0;
 }
