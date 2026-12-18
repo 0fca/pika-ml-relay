@@ -192,7 +192,14 @@ def main():
                                 assert reply["tool_name"] == "ptr_tool_1"
                                 assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
                                 assert q["options"]["num_predict"] == 1014
-                            message = {"role": "assistant", "content": "Verified answer"}
+                            content = "Verified answer"
+                            if self.server.scenario == "think_prefix":
+                                content = "<think>private-reasoning-sentinel</think>\n\n" + content
+                            elif self.server.scenario == "think_close":
+                                content = "</think>\n\n" + content
+                            elif self.server.scenario == "think_unclosed":
+                                content = "<think>private-reasoning-sentinel"
+                            message = {"role": "assistant", "content": content}
                         result = json.dumps(dict(message=message, done=True,
                                                  done_reason="length" if self.server.scenario == "length" else "stop",
                                                  eval_count=10)).encode()
@@ -207,7 +214,8 @@ def main():
                 try:
                     for scenario, expected, calls in (("normal", True, 1), ("multi", True, 2), ("stale", False, 0),
                         ("unknown", False, 0), ("extra", False, 0), ("limit", False, 3),
-                        ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("small_context", False, 0)):
+                        ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("small_context", False, 0),
+                        ("think_prefix", True, 1), ("think_close", True, 1), ("think_unclosed", False, 1)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
@@ -219,9 +227,11 @@ def main():
                         assert (proc.returncode == 0) == expected, (scenario, proc.stdout, proc.stderr)
                         assert server.executions == calls, (scenario, server.executions)
                         assert ("usermessage-chk" in proc.stdout) == expected, (scenario, proc.stdout)
+                        assert "private-reasoning-sentinel" not in proc.stdout + proc.stderr
                         if expected:
                             assert '"status":"completed"' in proc.stdout
                             assert "Verified answer" in proc.stdout
+                            assert "</think>" not in proc.stdout
                         else:
                             stages = {
                                 "stale": "capability_pin_mismatch",
@@ -232,6 +242,7 @@ def main():
                                 "unsupported": "model_exchange",
                                 "length": "model_output_limit",
                                 "small_context": "tool_result_context_budget",
+                                "think_unclosed": "model_invalid_answer_prefix",
                             }
                             assert f"stage={stages[scenario]} " in proc.stderr, (scenario, proc.stderr)
                             assert "private-model-error-sentinel" not in proc.stderr

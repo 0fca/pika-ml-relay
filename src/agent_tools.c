@@ -545,6 +545,32 @@ static void append_result(json_object *messages, const char *alias, json_object 
     json_object_array_add(messages, message);
 }
 
+/* Some Ollama templates put a leading reasoning delimiter in content even
+ * with think=false. Only normalize that reserved prefix; do not strip markup
+ * within a normal answer or expose a raw reasoning block to the client. */
+static const char *answer_without_think_prefix(const char *content)
+{
+    if (!content) return NULL;
+    const char *p = content;
+    while (*p && isspace((unsigned char)*p)) ++p;
+    const char open[] = "<think>", close[] = "</think>";
+    if (!strncmp(p, open, sizeof(open) - 1)) {
+        const char *end = strstr(p + sizeof(open) - 1, close);
+        const char *nested = strstr(p + sizeof(open) - 1, open);
+        if (!end || (nested && nested < end)) return NULL;
+        p = end + sizeof(close) - 1;
+    } else if (!strncmp(p, close, sizeof(close) - 1)) {
+        p += sizeof(close) - 1;
+    } else {
+        return *p ? content : NULL;
+    }
+
+    while (*p && isspace((unsigned char)*p)) ++p;
+    if (!*p || !strncmp(p, open, sizeof(open) - 1) ||
+        !strncmp(p, close, sizeof(close) - 1)) return NULL;
+    return p;
+}
+
 bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
 {
     bool ok = false;
@@ -624,12 +650,15 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         int proposal = proposal_checked(response, selected, &entry, &args, alias, &reason);
         if (proposal < 0) break;
         if (!proposal) {
-            const char *answer = string(field(field(response, "message"), "content"));
+            const char *content = string(field(field(response, "message"), "content"));
             const char *thinking = string(field(field(response, "message"), "thinking"));
             reason = "model_empty_answer";
-            if (!answer || !*answer) break;
+            if (!content || !*content) break;
             reason = "model_unexpected_thinking";
             if (thinking && *thinking) break;
+            reason = "model_invalid_answer_prefix";
+            const char *answer = answer_without_think_prefix(content);
+            if (!answer) break;
             json_object *frame = json_object_new_object(), *message = json_object_new_object();
             json_object_object_add(message, "role", json_object_new_string("assistant"));
             json_object_object_add(message, "content", json_object_new_string(answer));
