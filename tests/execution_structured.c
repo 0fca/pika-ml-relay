@@ -51,6 +51,19 @@ static void test_conversation_contract(void)
     check(!execution_validate(body, strlen(body)), "empty context rejected");
     snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[{\"role\":\"assistant\",\"content\":\"old facts\"}]}}", base);
     check(!execution_validate(body, strlen(body)), "assistant context rejected");
+    /* Replace the empty history array without changing provider/grant fields. */
+    const char *empty = strstr(base, "\"history\":[]");
+    const char *tail = empty + strlen("\"history\":[]");
+    const char *pair = "\"history\":[{\"role\":\"user\",\"content\":\"old question\"},{\"role\":\"assistant\",\"content\":\"old answer\"}]";
+    snprintf(body, sizeof(body), "%.*s%s%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[\"old question\"]}}",
+        (int)(empty - base), base, pair, tail);
+    check(!execution_validate(body, strlen(body)), "grounded history requires explicit Workspace contract");
+    snprintf(body, sizeof(body), "%.*s%s%s,\"workspaceHistory\":true,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[\"old question\"]}}",
+        (int)(empty - base), base, pair, tail);
+    check(execution_validate(body, strlen(body)), "Workspace history and retrieval context coexist");
+    snprintf(body, sizeof(body), "%.*s%s%s,\"workspaceHistory\":\"true\"}",
+        (int)(empty - base), base, pair, tail);
+    check(!execution_validate(body, strlen(body)), "Workspace history marker must be boolean");
     char too_long[502]; memset(too_long, 'x', 501); too_long[501] = 0;
     snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"%s\",\"priorQuestions\":[\"question\"]}}", base, too_long);
     check(!execution_validate(body, strlen(body)), "Note query over byte cap rejected");
