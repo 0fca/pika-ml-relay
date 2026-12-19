@@ -645,7 +645,7 @@ $(TMP_ROOT)/%.d: ;
 .PHONY : test/execution-structured
 test/execution-structured: | create_tree
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/agent_tools.c src/agent_round.c src/agent_budget.c src/execution_metrics.c src/ptr_client.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -lcurl -lcrypto -o $(TMP_ROOT)/execution_structured_test
-	$(TMP_ROOT)/execution_structured_test
+	python3 tests/execution_workspace.py $(TMP_ROOT)/execution_structured_test
 
 .PHONY : test
 test: | clean
