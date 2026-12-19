@@ -4,7 +4,6 @@
 #include <stdbool.h>
 #include "fiobj.h"
 
-bool download_tool(const char *tool_url, const char *name, const char *token);
 bool supports_tools(char* model);
 void extract_model(char** model, char* request);
 void load_models_from_ollama(void);

@@ -38,6 +38,11 @@ static void test_conversation_contract(void)
         "\"history\":[],\"knowledgeSources\":[{\"provider\":\"pika-note\",\"scope\":{\"bucketId\":\"00000000-0000-0000-0000-000000000001\"},\"accessToken\":\"ng1.opaque\"}],"
         "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":512,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60},\"think\":false";
     char body[8192];
+    const char *tool_scope = ",\"toolScope\":{\"mode\":\"readOnly\",\"capabilities\":[{\"toolId\":\"fixture.text_stats\",\"toolVersion\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}";
+    size_t base_length = strlen(base);
+    /* Replace the last false (think) only, preserving the existing contract. */
+    snprintf(body, sizeof(body), "%.*strue%s}", (int)(base_length - 5), base, tool_scope);
+    check(execution_validate(body, strlen(body)), "tool-mode thinking allowed");
     snprintf(body, sizeof(body), "%s}", base);
     check(execution_validate(body, strlen(body)), "legacy V1 request");
     snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"And day 3? Hunter stew recipe\",\"priorQuestions\":[\"Hunter stew recipe\",\"How long on day 1?\"]}}", base);

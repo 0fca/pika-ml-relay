@@ -1,5 +1,7 @@
-# PikaMLRelay
-This application is quickly and dirty written proxy server for the only use of my Master's project.
-Its only goal is to modify requests sent from backend which interacts with user to Ollama server - the task mostly consists of adding a sytsem prompt for specific models, verifies some abilities of models such as tool support or loads configured tools and downloads applicable scripts from my cloud storage.
+# Pika ML Relay
 
-Application is written using C11 and [facil.io](https://facil.io) high-performance webframework.
+Pika ML Relay (PMR) is the C11 inference relay for Pika Cloud, built with [facil.io](https://facil.io). It relays Ollama inference, handles session context, and supports the Execution V1 knowledge-provider contract.
+
+Under M3, tools run exclusively in Pika Tool Runtime (PTR), not in PMR. PMR does not download user scripts or execute local Python tools. The M3.1 adapter supports an operator-only fixture over mTLS; model-directed tool dispatch requires the M3.2 authorization and execution contract.
+
+See [PTR integration](docs/ptr-integration.md) and [Swarm deployment](deploy/pmr-stack.yaml).

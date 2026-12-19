@@ -1,7 +1,10 @@
 #include "main.h"
 #include "execution.h"
+#include "agent_tools.h"
+#include "ptr_client.h"
+#include <openssl/crypto.h>
 #include <ctype.h>
-#include <pthread.h>
+#include "plain_request.h"
 
 
 static FIOBJ paths = FIOBJ_INVALID;
@@ -11,196 +14,12 @@ static FIOBJ paths = FIOBJ_INVALID;
 volatile FIOBJ hssi_s = FIOBJ_INVALID;
 
 
-typedef struct pending_memory_s {
-  char *session_id;
-  char *request;
-  struct pending_memory_s *next;
-} pending_memory_t;
-
-static pthread_mutex_t pending_memory_lock = PTHREAD_MUTEX_INITIALIZER;
-static pending_memory_t *pending_memory_head = NULL;
-
 static bool valid_session_id(const char *session_id)
 {
   if (!session_id || !*session_id) return false;
   for (const unsigned char *p = (const unsigned char *)session_id; *p; p++)
     if (!isalnum(*p) && *p != '-' && *p != '_') return false;
   return true;
-}
-
-static void discard_pending_memory(const char *session_id)
-{
-  pthread_mutex_lock(&pending_memory_lock);
-  pending_memory_t **entry = &pending_memory_head;
-  while (*entry) {
-    if (strcmp((*entry)->session_id, session_id) == 0) {
-      pending_memory_t *removed = *entry;
-      *entry = removed->next;
-      free(removed->session_id);
-      free(removed->request);
-      free(removed);
-      break;
-    }
-    entry = &(*entry)->next;
-  }
-  pthread_mutex_unlock(&pending_memory_lock);
-}
-
-static bool store_pending_memory(const char *session_id, char *request)
-{
-  pending_memory_t *entry = calloc(1, sizeof(*entry));
-  if (!entry) return false;
-  entry->session_id = strdup(session_id);
-  entry->request = request;
-  if (!entry->session_id) {
-    free(entry);
-    return false;
-  }
-  pthread_mutex_lock(&pending_memory_lock);
-  pending_memory_t **current = &pending_memory_head;
-  while (*current) {
-    if (strcmp((*current)->session_id, session_id) == 0) {
-      pending_memory_t *old = *current;
-      entry->next = old->next;
-      *current = entry;
-      free(old->session_id);
-      free(old->request);
-      free(old);
-      pthread_mutex_unlock(&pending_memory_lock);
-      return true;
-    }
-    current = &(*current)->next;
-  }
-  entry->next = pending_memory_head;
-  pending_memory_head = entry;
-  pthread_mutex_unlock(&pending_memory_lock);
-  return true;
-}
-
-static char *take_pending_memory(const char *session_id)
-{
-  char *request = NULL;
-  pthread_mutex_lock(&pending_memory_lock);
-  pending_memory_t **entry = &pending_memory_head;
-  while (*entry) {
-    if (strcmp((*entry)->session_id, session_id) == 0) {
-      pending_memory_t *removed = *entry;
-      *entry = removed->next;
-      request = removed->request;
-      free(removed->session_id);
-      free(removed);
-      break;
-    }
-    entry = &(*entry)->next;
-  }
-  pthread_mutex_unlock(&pending_memory_lock);
-  return request;
-}
-
-static void on_memory_header_present(http_s *h)
-{
-  FIOBJ headers = h->headers;
-  FIOBJ r = http_req2str(h);
-  FIOBJ query_cp = fiobj_str_copy(h->query);
-  char *session_id = read_string_since(fiobj_obj2cstr(query_cp).data, "=");
-  if (!valid_session_id(session_id)) {
-    fiobj_free(query_cp);
-    fiobj_free(r);
-    return;
-  }
-  FIOBJ mem_hdr_key = fiobj_str_new("x-memory", 8);
-  int is_present = fiobj_hash_haskey(headers, mem_hdr_key);
-  log_debug("MEM-HDR: %d", is_present);
-  if(is_present == 1)
-  {
-    FIOBJ memory_config = fiobj_hash_get(headers, mem_hdr_key);
-    log_debug("HDR-TYPE: %s", fiobj_type_name(memory_config));
-    if(fiobj_type_is(memory_config, FIOBJ_T_STRING) == 1)
-    {
-      FIOBJ mem_off_str = fiobj_str_new("0", 1);
-
-      if(strcmp(fiobj_obj2cstr(memory_config).data, fiobj_obj2cstr(mem_off_str).data) == 0)
-      {
-        log_debug("Memory header is set to 0, skipping");
-        discard_pending_memory(session_id);
-        fiobj_free(query_cp);
-        fiobj_free(r);
-        fiobj_free(mem_hdr_key);
-        //fiobj_free(memory_config);
-        fiobj_free(mem_off_str);
-        return;
-      }
-      fio_str_info_s b = fiobj_obj2cstr(h->body);
-      char* msg = newest_message_from_request(b.data);
-      char* model = malloc(MODEL_NAME_L);
-      extract_model(&model, b.data);
-      char fname[512];
-      int fname_len = snprintf(fname, sizeof(fname), "tools/%s_message", session_id);
-      FILE *fp = fname_len > 0 && (size_t)fname_len < sizeof(fname) ? fopen(fname, "w") : NULL;
-      if (!fp) {
-        log_warn("Unable to prepare memory input.");
-        fiobj_free(query_cp);
-        fiobj_free(r);
-        fiobj_free(mem_hdr_key);
-        fiobj_free(mem_off_str);
-        return;
-      }
-      fprintf(fp, "%s", msg);
-      fclose(fp);
-      // Memory script shall be deployed not as a tool, but with a server itself or configured through .json
-      char* memory_result = malloc(MEMRES_L);
-      memset(memory_result, 0, MEMRES_L);
-      char *memory_args[] = {model, session_id, NULL};
-      if (!execute_tool_argv("python", "tools/memory.py", memory_args, memory_result, MEMRES_L))
-          log_warn("Memory tool execution failed.");
-      FIOBJ memory_message = fiobj_hash_new();
-      FIOBJ memory_message_obj = fiobj_str_new(memory_result, strlen(memory_result));
-      FIOBJ role_key_s = fiobj_str_new("role", 4);
-      FIOBJ content_key_s = fiobj_str_new("content", 7);
-      FIOBJ system_key_s = fiobj_str_new("system", 6);
-      // FIXME: Move keys and value objects into refference access variable, so those could be freed
-      fiobj_hash_set(memory_message, role_key_s, system_key_s);
-      fiobj_hash_set(memory_message, content_key_s, memory_message_obj);
-      char* req_handle = malloc(b.len + 1);
-      if (!req_handle) {
-        free(memory_result);
-        fiobj_free(query_cp);
-        fiobj_free(memory_message);
-        fiobj_free(r);
-        fiobj_free(mem_hdr_key);
-        fiobj_free(mem_off_str);
-        return;
-      }
-      memcpy(req_handle, b.data, b.len + 1);
-      char *original_req_handle = req_handle;
-      push_on_top_curr_req_messages(memory_message, &req_handle);
-      if (req_handle != original_req_handle)
-        free(original_req_handle);
-      if (!store_pending_memory(session_id, req_handle))
-        free(req_handle);
-      free(memory_result);
-      fiobj_free(query_cp);
-      fiobj_free(memory_message_obj);
-      fiobj_free(role_key_s);
-      fiobj_free(content_key_s);
-      fiobj_free(system_key_s);
-      fiobj_free(memory_message);
-      fiobj_free(r);
-      fiobj_free(mem_hdr_key);
-    }
-    else
-    {
-      fiobj_free(query_cp);
-      fiobj_free(r);
-      fiobj_free(mem_hdr_key);
-    }
-  }
-  else
-  {
-    fiobj_free(query_cp);
-    fiobj_free(r);
-    fiobj_free(mem_hdr_key);
-  }
 }
 
 static void on_models_request(http_s *h) {
@@ -233,35 +52,16 @@ static void on_chat_message(http_s *h) {
 
   if(is_post == 0){
     char* response;
-    char* request_body = NULL;
-    FIOBJ rag_key = fiobj_str_new("x-rag", 5);
-    FIOBJ rag_value = fiobj_hash_get(h->headers, rag_key);
-    bool rag = fiobj_type_is(rag_value, FIOBJ_T_STRING) == 1 &&
-        strcmp(fiobj_obj2cstr(rag_value).data, "1") == 0;
-    fiobj_free(rag_key);
-    if(rag){
-      fio_str_info_s rb = fiobj_obj2cstr(json);
-      request_body = malloc(rb.len + 1);
-      if (!request_body) {
-        fiobj_free(query_cp);
-        http_send_error(h, 500);
-        return;
-      }
-      memcpy(request_body, rb.data, rb.len);
-      request_body[rb.len] = '\0';
-    } else {
-      request_body = take_pending_memory(sess_id_raw);
-      if (!request_body) {
-        fio_str_info_s rb = fiobj_obj2cstr(json);
-        request_body = malloc(rb.len + 1);
-        if (!request_body) {
-          fiobj_free(query_cp);
-          http_send_error(h, 500);
-          return;
-        }
-        memcpy(request_body, rb.data, rb.len);
-        request_body[rb.len] = '\0';
-      }
+    fio_str_info_s body = fiobj_obj2cstr(json);
+    char *request_body = NULL;
+    FIOBJ tool_key = fiobj_str_new("x-tool", 6);
+    bool explicit_tool = fiobj_hash_haskey(h->headers, tool_key);
+    fiobj_free(tool_key);
+    if (explicit_tool || !pmr_plain_request(body.data, body.len, &request_body)) {
+      log_warn("Tool-bearing or invalid legacy chat request rejected.");
+      fiobj_free(query_cp);
+      http_send_error(h, 400);
+      return;
     }
     FIOBJ key = fiobj_str_new(sess_id_raw, strlen(sess_id_raw));
     http_sse_s* hssi = (http_sse_s*)fiobj_ptr_unwrap(fiobj_hash_get(hssi_s, key));
@@ -289,7 +89,130 @@ static void on_chat_message(http_s *h) {
 
 // Server-based functions
 
+/* Authenticate publication independently of inference, before reading or
+ * relaying artifacts. PTR also verifies this credential over mTLS. */
+static bool publication_authenticate(const char secret[65])
+{
+  const char *path = getenv("PMR_PTR_PUBLICATION_SECRET_FILE");
+  if (!path || path[0] != '/') {
+    log_warn("PTR publication rejected: stage=pmr_secret_config");
+    return false;
+  }
+  FILE *file = fopen(path, "rb");
+  if (!file) {
+    log_warn("PTR publication rejected: stage=pmr_secret_read");
+    return false;
+  }
+  char expected[67] = {0};
+  size_t len = fread(expected, 1, sizeof(expected), file);
+  bool ok = !ferror(file) && (len == 64 || (len == 65 && expected[64] == '\n'));
+  fclose(file);
+  if (!ok) {
+    log_warn("PTR publication rejected: stage=pmr_secret_format");
+  } else if (CRYPTO_memcmp(expected, secret, 64) != 0) {
+    log_warn("PTR publication rejected: stage=pmr_secret_mismatch");
+    ok = false;
+  }
+  OPENSSL_cleanse(expected, sizeof(expected));
+  return ok;
+}
+
+static void on_ptr_publish(http_s *h)
+{
+  static atomic_flag busy = ATOMIC_FLAG_INIT;
+  if (!execution_authenticate(h)) {
+    log_warn("PTR publication rejected: stage=pmr_execution_auth");
+    http_send_error(h, 403);
+    return;
+  }
+  if (compare_string(h->method, "POST") != 0) {
+    http_send_error(h, 405);
+    return;
+  }
+  static const char header_name[] = "x-ptr-publication-secret";
+  FIOBJ key = fiobj_str_new(header_name, sizeof(header_name) - 1);
+  FIOBJ value = fiobj_hash_get(h->headers, key);
+  fiobj_free(key);
+  if (fiobj_type(value) != FIOBJ_T_STRING) {
+    log_warn("PTR publication rejected: stage=pmr_publication_header");
+    http_send_error(h, 403);
+    return;
+  }
+  fio_str_info_s header = fiobj_obj2cstr(value);
+  char secret[65] = {0};
+  if (header.len != sizeof(secret) - 1) {
+    log_warn("PTR publication rejected: stage=pmr_publication_header_length");
+    http_send_error(h, 403);
+    return;
+  }
+  memcpy(secret, header.data, sizeof(secret) - 1);
+  if (strspn(secret, "0123456789abcdef") != sizeof(secret) - 1) {
+    log_warn("PTR publication rejected: stage=pmr_publication_header_format");
+    OPENSSL_cleanse(secret, sizeof(secret));
+    http_send_error(h, 403);
+    return;
+  }
+  if (!publication_authenticate(secret)) {
+    OPENSSL_cleanse(secret, sizeof(secret));
+    http_send_error(h, 403);
+    return;
+  }
+  fio_str_info_s body = fiobj_obj2cstr(h->body);
+  if (!body.data || !body.len || body.len > 128U * 1024U || memchr(body.data, 0, body.len)) {
+    log_warn("PTR publication rejected: stage=pmr_envelope");
+    OPENSSL_cleanse(secret, sizeof(secret));
+    http_send_error(h, body.len > 128U * 1024U ? 413 : 400);
+    return;
+  }
+  if (atomic_flag_test_and_set(&busy)) {
+    log_warn("PTR publication rejected: stage=pmr_busy");
+    OPENSSL_cleanse(secret, sizeof(secret));
+    http_send_error(h, 429);
+    return;
+  }
+
+  char *payload = strndup(body.data, body.len), *response = NULL;
+  ptr_config config;
+  long code = 0;
+  ptr_status status = ptr_config_init(&config);
+  if (status != PTR_OK) {
+    log_warn("PTR publication unavailable: stage=pmr_ptr_config status=%s", ptr_status_name(status));
+  } else if (!payload) {
+    status = PTR_UNAVAILABLE;
+    log_warn("PTR publication unavailable: stage=pmr_allocation");
+  } else {
+    status = ptr_registry_publish(&config, payload, secret, ptr_mono_ms() + 3000, &code, &response);
+    if (status != PTR_OK || code != 200)
+      log_warn("PTR publication failed: stage=ptr_exchange status=%s http=%ld", ptr_status_name(status), code);
+    else
+      log_info("PTR publication acknowledged: http=200");
+  }
+  free(payload);
+  OPENSSL_cleanse(secret, sizeof(secret));
+
+  if (status == PTR_OK && code == 200) {
+    http_set_header(h, HTTP_HEADER_CONTENT_TYPE, http_mimetype_find("json", 4));
+    http_send_body(h, response, strlen(response));
+  } else if (status == PTR_OK && (code == 400 || code == 403 || code == 409 || code == 413 || code == 429 || code == 503 || code == 504)) {
+    http_send_error(h, (size_t)code);
+  } else if (status == PTR_TIMEOUT) {
+    http_send_error(h, 504);
+  } else if (status == PTR_TRANSPORT || status == PTR_PROTOCOL_ERROR || status == PTR_OK) {
+    http_send_error(h, 502);
+  } else {
+    http_send_error(h, 503);
+  }
+  free(response);
+  atomic_flag_clear(&busy);
+}
+
 static void on_http_request(http_s *h) {
+  if (compare_string(h->path, "/chat/tools/publish") == 0) { on_ptr_publish(h); return; }
+  if (compare_string(h->path, "/chat/tools") == 0) {
+    if (!execution_authenticate(h)) { http_send_error(h, 403); return; }
+    if (compare_string(h->method, "GET") != 0) { http_send_error(h, 405); return; }
+    agent_tools_catalog_http(h); return;
+  }
   if (compare_string(h->path, "/chat/execute") == 0) { execution_handle_post(h); return; }
   // Handle /models directly (not in config endpoints)
   if(compare_string(h->path, "/models") == 0){
@@ -303,7 +226,6 @@ static void on_http_request(http_s *h) {
       if(strcmp(path, "/chat/message") == 0){
         fio_str_info_s q = fiobj_obj2cstr(h->query);
         if (q.len >= 13 && !memcmp(q.data, "sess_id=exec-", 13)) { http_send_error(h, 400); return; }
-        on_memory_header_present(h);
         on_chat_message(h);
         break;
       }
@@ -335,7 +257,6 @@ static void on_sse_close(http_sse_s* sse){
   FIOBJ skey = fiobj_str_new(sse->udata, strlen(sse->udata));
   log_debug("%s :: %s", "TRY-DISCONN", sse->udata);
   fiobj_hash_remove(hssi_s, skey);
-  discard_pending_memory(sse->udata);
   log_debug("%s", "OK-DISCONN");
   log_info("Session for %s disconnected", sse->udata);
 }

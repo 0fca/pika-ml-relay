@@ -1,0 +1,813 @@
+#define _GNU_SOURCE
+#include "main.h"
+#include "agent_tools.h"
+#include "agent_round.h"
+#include "ptr_client.h"
+
+#include <ctype.h>
+#include <limits.h>
+#include <openssl/rand.h>
+#include <pthread.h>
+#include <stdint.h>
+
+#define CONTEXT_RESERVE 512U
+#define FOLLOWUP_RESERVE 128
+#define RESULT_CONTEXT_RESERVE 4608
+#define RESULT_ENVELOPE_RESERVE 512
+#define MODEL_CALL_ID_LIMIT 128U
+
+static json_object *field(json_object *object, const char *key)
+{
+    json_object *value = NULL;
+    return json_object_is_type(object, json_type_object) &&
+        json_object_object_get_ex(object, key, &value) ? value : NULL;
+}
+
+static bool has(json_object *object, const char *key)
+{
+    json_object *value = NULL;
+    return json_object_is_type(object, json_type_object) &&
+        json_object_object_get_ex(object, key, &value);
+}
+
+static const char *string(json_object *value)
+{
+    if (!json_object_is_type(value, json_type_string)) return NULL;
+    const char *s = json_object_get_string(value);
+    return strlen(s) == (size_t)json_object_get_string_len(value) ? s : NULL;
+}
+
+static bool equals(json_object *value, const char *expected)
+{
+    const char *s = string(value);
+    return s && !strcmp(s, expected);
+}
+
+static int integer(json_object *value, int min, int max)
+{
+    if (!json_object_is_type(value, json_type_int)) return -1;
+    int64_t n = json_object_get_int64(value);
+    return n >= min && n <= max ? (int)n : -1;
+}
+
+static bool identifier(const char *s, bool field_name)
+{
+    if (!s || !*s || strlen(s) > (field_name ? 32U : 64U)) return false;
+    if (!(*s >= 'a' && *s <= 'z') && !(field_name && *s >= 'A' && *s <= 'Z')) return false;
+    for (; *s; s++)
+        if (!(*s >= 'a' && *s <= 'z') && !(*s >= '0' && *s <= '9') &&
+            *s != '_' && !(field_name ? (*s >= 'A' && *s <= 'Z') : (*s == '.' || *s == '-'))) return false;
+    return true;
+}
+static bool pin_valid(json_object *pin)
+{
+    const char *digest = string(field(pin, "digest"));
+    return identifier(string(field(pin, "toolId")), false) &&
+        integer(field(pin, "toolVersion"), 1, INT_MAX) > 0 &&
+        digest && strlen(digest) == 64 && strspn(digest, "0123456789abcdef") == 64;
+}
+static bool same_pin(json_object *a, json_object *b)
+{
+    return equals(field(a, "toolId"), string(field(b, "toolId"))) &&
+        integer(field(a, "toolVersion"), 1, INT_MAX) == integer(field(b, "toolVersion"), 1, INT_MAX) &&
+        equals(field(a, "digest"), string(field(b, "digest")));
+}
+bool agent_tool_scope_valid(json_object *scope)
+{
+    json_object *pins = field(scope, "capabilities");
+    if (!json_object_is_type(scope, json_type_object) || json_object_object_length(scope) != 2 ||
+        !equals(field(scope, "mode"), "readOnly") || !json_object_is_type(pins, json_type_array)) return false;
+    size_t n = json_object_array_length(pins);
+    if (!n || n > 8) return false;
+    for (size_t i = 0; i < n; i++) {
+        json_object *pin = json_object_array_get_idx(pins, i);
+        if (!pin_valid(pin) || json_object_object_length(pin) != 3) return false;
+        for (size_t j = 0; j < i; j++) if (same_pin(pin, json_object_array_get_idx(pins, j))) return false;
+    }
+    return true;
+}
+static bool schema_valid(json_object *schema)
+{
+    if (!json_object_is_type(schema, json_type_object) || json_object_object_length(schema) > 8) return false;
+    json_object_object_foreach(schema, key, kind) {
+        if (!identifier(key, true) || !(equals(kind, "string") || equals(kind, "integer") || equals(kind, "boolean"))) return false;
+    }
+    return true;
+}
+static bool values_valid(json_object *schema, json_object *values)
+{
+    if (!json_object_is_type(values, json_type_object) ||
+        json_object_object_length(values) != json_object_object_length(schema)) return false;
+    json_object_object_foreach(schema, key, kind) {
+        json_object *v = field(values, key);
+        if (equals(kind, "string")) {
+            const char *s = string(v);
+            if (!s || strlen(s) > 4096) return false;
+        } else if (equals(kind, "integer")) {
+            if (!json_object_is_type(v, json_type_int) || json_object_get_int64(v) < INT_MIN ||
+                json_object_get_int64(v) > INT_MAX) return false;
+        } else if (!json_object_is_type(v, json_type_boolean)) return false;
+    }
+    return true;
+}
+static bool catalog_engines_valid(json_object *root)
+{
+    size_t fields = json_object_object_length(root);
+    json_object *engines = field(root, "engines");
+    json_object *statuses = field(root, "engineStatuses");
+    if (fields == 2) {
+        if (has(root, "engines") || has(root, "engineStatuses")) return false;
+    } else {
+        if ((fields != 3 && fields != 4) || !json_object_is_type(engines, json_type_array)) return false;
+        size_t count = json_object_array_length(engines);
+        if (count < 1 || count > 2 || !equals(json_object_array_get_idx(engines, 0), "python") ||
+            (count == 2 && !equals(json_object_array_get_idx(engines, 1), "topaz"))) return false;
+        if (fields == 3) {
+            if (has(root, "engineStatuses")) return false;
+        } else {
+            if (!json_object_is_type(statuses, json_type_array)) return false;
+            size_t installed = json_object_array_length(statuses);
+            if (installed < count || installed > 2) return false;
+            for (size_t i = 0; i < installed; i++) {
+                json_object *status = json_object_array_get_idx(statuses, i);
+                json_object *available = field(status, "available");
+                bool ready = i < count;
+                if (!json_object_is_type(status, json_type_object) || json_object_object_length(status) != 3 ||
+                    !equals(field(status, "engine"), i == 0 ? "python" : "topaz") ||
+                    !json_object_is_type(available, json_type_boolean) || json_object_get_boolean(available) != ready ||
+                    !equals(field(status, "reason"), ready ? "ready" : "probe_failed")) return false;
+            }
+        }
+    }
+    return true;
+}
+bool agent_tool_catalog_valid(json_object *root)
+{
+    json_object *caps = field(root, "capabilities");
+    if (!root || integer(field(root, "protocolVersion"), 2, 2) != 2 ||
+        !json_object_is_type(caps, json_type_array) || json_object_array_length(caps) > 8) return false;
+    if (!catalog_engines_valid(root)) return false;
+    for (size_t i = 0; i < json_object_array_length(caps); i++) {
+        json_object *cap = json_object_array_get_idx(caps, i);
+        const char *desc = string(field(cap, "description"));
+        if (!pin_valid(cap) || json_object_object_length(cap) != 7 || !desc || !*desc || strlen(desc) > 256 ||
+            !equals(field(cap, "capabilityClass"), "read_only") || !schema_valid(field(cap, "inputSchema")) ||
+            !schema_valid(field(cap, "resultSchema"))) return false;
+        for (size_t j = 0; j < i; j++) if (same_pin(cap, json_object_array_get_idx(caps, j))) return false;
+    }
+    return true;
+}
+static json_object *discover(const ptr_config *config, int64_t deadline, const atomic_bool *cancelled)
+{
+    char *body = NULL;
+    ptr_status status = ptr_registry_fetch(config, deadline, cancelled, &body);
+    if (status != PTR_OK) {
+        log_warn("M3 PTR discovery failed: status=%s", ptr_status_name(status));
+        return NULL;
+    }
+    json_object *root = agent_tool_parse(body, strlen(body));
+    free(body);
+    if (!agent_tool_catalog_valid(root)) {
+        log_warn("M3 PTR discovery failed: invalid_catalog");
+        json_object_put(root);
+        return NULL;
+    }
+    return root;
+}
+void agent_tools_catalog_http(http_s *h)
+{
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&busy)) { http_send_error(h, 503); return; }
+    ptr_config config;
+    json_object *catalog = NULL;
+    if (ptr_config_init(&config) == PTR_OK) catalog = discover(&config, ptr_mono_ms() + 1000, NULL);
+    if (catalog) {
+        const char *body = json_object_to_json_string_ext(catalog, JSON_C_TO_STRING_PLAIN);
+        http_set_header(h, HTTP_HEADER_CONTENT_TYPE, http_mimetype_find("json", 4));
+        http_send_body(h, (char *)body, strlen(body));
+    } else http_send_error(h, 503);
+    json_object_put(catalog);
+    atomic_flag_clear(&busy);
+}
+static json_object *select_caps(json_object *scope, json_object *root)
+{
+    json_object *pins = field(scope, "capabilities"), *caps = field(root, "capabilities");
+    json_object *selected = json_object_new_array();
+    for (size_t i = 0; i < json_object_array_length(pins); i++) {
+        json_object *pin = json_object_array_get_idx(pins, i), *match = NULL;
+        for (size_t j = 0; j < json_object_array_length(caps); j++) {
+            json_object *cap = json_object_array_get_idx(caps, j);
+            if (same_pin(pin, cap)) { match = cap; break; }
+        }
+        if (!match) { json_object_put(selected); return NULL; }
+        json_object_array_add(selected, json_object_get(match));
+    }
+    return selected;
+}
+static void alias_for(size_t i, char alias[24]) { snprintf(alias, 24, "ptr_tool_%u", (unsigned)i + 1); }
+static json_object *schemas(json_object *selected)
+{
+    json_object *tools = json_object_new_array();
+    for (size_t i = 0; i < json_object_array_length(selected); i++) {
+        json_object *cap = json_object_array_get_idx(selected, i), *schema = field(cap, "inputSchema");
+        json_object *tool = json_object_new_object(), *fn = json_object_new_object();
+        json_object *params = json_object_new_object(), *properties = json_object_new_object(), *required = json_object_new_array();
+        char alias[24]; alias_for(i, alias);
+        json_object_object_add(tool, "type", json_object_new_string("function"));
+        json_object_object_add(tool, "function", fn);
+        json_object_object_add(fn, "name", json_object_new_string(alias));
+        json_object_object_add(fn, "description", json_object_get(field(cap, "description")));
+        json_object_object_add(fn, "parameters", params);
+        json_object_object_add(params, "type", json_object_new_string("object"));
+        json_object_object_add(params, "properties", properties);
+        json_object_object_add(params, "required", required);
+        json_object_object_add(params, "additionalProperties", json_object_new_boolean(false));
+        json_object_object_foreach(schema, key, kind) {
+            json_object *prop = json_object_new_object();
+            json_object_object_add(prop, "type", json_object_get(kind));
+            json_object_object_add(properties, key, prop);
+            json_object_array_add(required, json_object_new_string(key));
+        }
+        json_object_array_add(tools, tool);
+    }
+    return tools;
+}
+
+/* json-c validates syntax first. Walk the valid JSON lexemes to reject
+ * duplicate decoded member names (including escaped aliases and NUL keys). */
+typedef struct { const char *p, *end; } cursor;
+
+static void whitespace(cursor *c)
+{
+    while (c->p < c->end && strchr(" \r\n\t", *c->p)) c->p++;
+}
+
+static bool quoted(cursor *c)
+{
+    if (c->p == c->end || *c->p++ != '"') return false;
+    while (c->p < c->end) {
+        char ch = *c->p++;
+        if (ch == '"') return true;
+        if (ch == '\\') {
+            if (c->p == c->end) return false;
+            c->p++;
+        }
+    }
+    return false;
+}
+
+static bool unique_value(cursor *c, unsigned depth)
+{
+    whitespace(c);
+    if (c->p == c->end || depth > 24) return false;
+    if (*c->p == '"') return quoted(c);
+    if (*c->p != '{' && *c->p != '[') {
+        const char *start = c->p;
+        while (c->p < c->end && !strchr(",]} \t\r\n", *c->p)) c->p++;
+        return c->p != start;
+    }
+    bool object = *c->p++ == '{';
+    char close = object ? '}' : ']';
+    json_object *keys = object ? json_object_new_object() : NULL;
+    bool ok = !object || keys;
+    whitespace(c);
+    if (ok && c->p < c->end && *c->p == close) { c->p++; goto done; }
+    while (ok && c->p < c->end) {
+        if (object) {
+            const char *start = c->p;
+            if (!quoted(c)) { ok = false; break; }
+            char *raw = strndup(start, (size_t)(c->p - start));
+            json_object *key = raw ? json_tokener_parse(raw) : NULL;
+            free(raw);
+            const char *name = string(key);
+            if (!name || has(keys, name) ||
+                json_object_object_add(keys, name, json_object_new_boolean(true)) != 0) ok = false;
+            json_object_put(key);
+            whitespace(c);
+            if (!ok || c->p == c->end || *c->p++ != ':') { ok = false; break; }
+        }
+        if (!unique_value(c, depth + 1)) { ok = false; break; }
+        whitespace(c);
+        if (c->p == c->end) { ok = false; break; }
+        if (*c->p == close) { c->p++; goto done; }
+        if (*c->p++ != ',') { ok = false; break; }
+        whitespace(c);
+    }
+    ok = false;
+done:
+    json_object_put(keys);
+    return ok;
+}
+
+static bool valid_utf8(const char *data, size_t length)
+{
+    for (size_t i = 0; i < length;) {
+        unsigned char c = (unsigned char)data[i++];
+        unsigned code = c, extra = 0, minimum = 0;
+        if (c < 0x80) continue;
+        if (c >= 0xc2 && c <= 0xdf) { code = c & 31; extra = 1; minimum = 0x80; }
+        else if (c >= 0xe0 && c <= 0xef) { code = c & 15; extra = 2; minimum = 0x800; }
+        else if (c >= 0xf0 && c <= 0xf4) { code = c & 7; extra = 3; minimum = 0x10000; }
+        else return false;
+        if (extra > length - i) return false;
+        while (extra--) {
+            unsigned char b = (unsigned char)data[i++];
+            if ((b & 0xc0) != 0x80) return false;
+            code = (code << 6) | (b & 63);
+        }
+        if (code < minimum || code > 0x10ffff ||
+            (code >= 0xd800 && code <= 0xdfff)) return false;
+    }
+    return true;
+}
+
+json_object *agent_tool_parse(const char *data, size_t length)
+{
+    if (!data || !length || length > INT_MAX || memchr(data, 0, length) ||
+        !valid_utf8(data, length)) return NULL;
+    json_tokener *tok = json_tokener_new_ex(24);
+    if (!tok) return NULL;
+    json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+    json_object *value = json_tokener_parse_ex(tok, data, (int)length);
+    bool ok = json_tokener_get_error(tok) == json_tokener_success;
+    json_tokener_free(tok);
+    cursor c = {data, data + length};
+    ok = ok && json_object_is_type(value, json_type_object) && unique_value(&c, 0);
+    whitespace(&c);
+    if (!ok || c.p != c.end) { json_object_put(value); return NULL; }
+    return value;
+}
+
+static bool model_call_id_valid(const char *id)
+{
+    if (!id || !*id || strlen(id) > MODEL_CALL_ID_LIMIT) return false;
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.')) return false;
+    return true;
+}
+
+static int proposal_checked(json_object *response, json_object *selected, json_object **entry,
+    json_object **arguments, char alias[24], const char **reason)
+{
+    *entry = NULL;
+    *arguments = NULL;
+    *reason = "proposal_message";
+    json_object *message = field(response, "message");
+    if (has(response, "tool_calls") || !equals(field(message, "role"), "assistant") ||
+        has(message, "tools")) return -1;
+    if (!has(message, "tool_calls")) return 0;
+    json_object *calls = field(message, "tool_calls");
+    *reason = "proposal_calls_type";
+    if (!json_object_is_type(calls, json_type_array)) return -1;
+    size_t count = json_object_array_length(calls);
+    if (count == 0) return 0;
+    *reason = "proposal_call_count";
+    if (count != 1) return -1;
+    json_object *call = json_object_array_get_idx(calls, 0), *fn = field(call, "function");
+    *reason = "proposal_call_shape";
+    if (!json_object_is_type(call, json_type_object) || !json_object_is_type(fn, json_type_object) ||
+        json_object_object_length(call) != 1 + has(call, "type") + has(call, "id") ||
+        (has(call, "id") && !model_call_id_valid(string(field(call, "id")))) ||
+        (has(call, "type") && !equals(field(call, "type"), "function")) ||
+        json_object_object_length(fn) != (has(fn, "index") ? 3 : 2) ||
+        (has(fn, "index") && integer(field(fn, "index"), 0, 0) != 0)) return -1;
+    json_object *args = field(fn, "arguments");
+    *reason = "proposal_unknown_alias";
+    for (size_t i = 0; i < json_object_array_length(selected); i++) {
+        alias_for(i, alias);
+        if (!equals(field(fn, "name"), alias)) continue;
+        json_object *cap = json_object_array_get_idx(selected, i);
+        *reason = "proposal_arguments";
+        if (!values_valid(field(cap, "inputSchema"), args)) return -1;
+        *entry = cap;
+        *arguments = args;
+        return 1;
+    }
+    return -1;
+}
+
+int agent_tool_proposal(json_object *response, json_object *selected, json_object **entry,
+    json_object **arguments, char alias[24])
+{
+    const char *reason = NULL;
+    return proposal_checked(response, selected, entry, arguments, alias, &reason);
+}
+
+typedef struct {
+    http_sse_s *sse;
+    atomic_bool cancelled, finished;
+} turn_state;
+
+static void *watch_disconnect(void *arg)
+{
+    turn_state *turn = arg;
+    while (!atomic_load(&turn->finished)) {
+        if (http_sse2uuid(turn->sse) == -1) {
+            atomic_store(&turn->cancelled, true);
+            break;
+        }
+        struct timespec delay = {0, 25000000L};
+        nanosleep(&delay, NULL);
+    }
+    return NULL;
+}
+
+static bool emit(turn_state *turn, const char *event, json_object *data);
+
+typedef struct {
+    CURL *curl;
+    agent_round *round;
+    size_t received;
+} round_transfer;
+
+static bool emit_thinking(void *context, const char *text)
+{
+    turn_state *turn = context;
+    json_object *frame = json_object_new_object(), *message = json_object_new_object();
+    json_object_object_add(message, "role", json_object_new_string("assistant"));
+    json_object_object_add(message, "thinking", json_object_new_string(text));
+    json_object_object_add(frame, "message", message);
+    json_object_object_add(frame, "done", json_object_new_boolean(false));
+    bool ok = emit(turn, "usermessage-chk", frame);
+    json_object_put(frame);
+    return ok;
+}
+
+static size_t receive(char *data, size_t size, size_t count, void *arg)
+{
+    round_transfer *transfer = arg;
+    if (size && count > SIZE_MAX / size) return 0;
+    size_t n = size * count;
+    long status = 0;
+    if (curl_easy_getinfo(transfer->curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
+        status != 200 || !agent_round_feed(transfer->round, data, n)) return 0;
+    transfer->received += n;
+    return n;
+}
+
+static int progress(void *arg, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d)
+{
+    (void)a; (void)b; (void)c; (void)d;
+    turn_state *turn = arg;
+    return atomic_load(&turn->cancelled);
+}
+
+static json_object *infer(json_object *request, turn_state *turn, int64_t deadline)
+{
+    int64_t now = ptr_mono_ms();
+    if (now < 0 || deadline <= now || atomic_load(&turn->cancelled)) return NULL;
+    CURL *curl = curl_easy_init();
+    bool thinking = json_object_get_boolean(field(request, "think"));
+    round_transfer buffer = {.curl = curl, .round = agent_round_new(thinking, emit_thinking, turn)};
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    json_object *result = NULL;
+    if (!buffer.round || !curl || !headers) goto cleanup;
+    const char *body = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
+    if (!body) goto cleanup;
+#define SET(option, value) if (curl_easy_setopt(curl, option, value) != CURLE_OK) goto cleanup
+#ifdef PMR_AGENT_TEST
+    /* Only the separately compiled test driver may select its loopback mock. */
+    SET(CURLOPT_URL, getenv("PMR_TEST_OLLAMA_URL"));
+#else
+    SET(CURLOPT_URL, OLLAMA_CHAT_ENDPOINT);
+#endif
+    SET(CURLOPT_HTTPHEADER, headers);
+    SET(CURLOPT_POSTFIELDS, body);
+    SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(body));
+    SET(CURLOPT_WRITEFUNCTION, receive);
+    SET(CURLOPT_WRITEDATA, &buffer);
+    SET(CURLOPT_XFERINFOFUNCTION, progress);
+    SET(CURLOPT_XFERINFODATA, turn);
+    SET(CURLOPT_NOPROGRESS, 0L);
+    SET(CURLOPT_NOSIGNAL, 1L);
+    SET(CURLOPT_PROXY, "");
+    SET(CURLOPT_FOLLOWLOCATION, 0L);
+    SET(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    SET(CURLOPT_TIMEOUT_MS, (long)(deadline - now));
+#undef SET
+    long status = 0;
+    CURLcode transfer = curl_easy_perform(curl);
+    CURLcode info = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (transfer == CURLE_OK && info == CURLE_OK && status == 200 && !atomic_load(&turn->cancelled))
+        result = agent_round_finish(buffer.round);
+    if (!result)
+        log_warn("M3 model response rejected: curl=%d http=%ld bytes=%zu cancelled=%d",
+            (int)transfer, status, buffer.received, atomic_load(&turn->cancelled));
+cleanup:
+    if (curl) curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
+    agent_round_free(buffer.round);
+    return result;
+}
+
+static bool uuid(char out[PTR_ID_SIZE])
+{
+    unsigned char b[16];
+    if (RAND_bytes(b, sizeof(b)) != 1) return false;
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    snprintf(out, PTR_ID_SIZE,
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return true;
+}
+
+static bool emit(turn_state *turn, const char *event, json_object *data)
+{
+    const char *body = json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN);
+    return body && !atomic_load(&turn->cancelled) &&
+        http_sse_write(turn->sse, .event = {.data = (char *)event, .len = strlen(event)},
+            .data = {.data = (char *)body, .len = strlen(body)}) == 0;
+}
+
+static void copy_pin(json_object *out, json_object *entry)
+{
+    json_object_object_add(out, "toolId", json_object_get(field(entry, "toolId")));
+    json_object_object_add(out, "toolVersion", json_object_get(field(entry, "toolVersion")));
+    json_object_object_add(out, "digest", json_object_get(field(entry, "digest")));
+}
+static bool tool_event(turn_state *turn, json_object *entry, int index, const char *status, json_object *result)
+{
+    json_object *event = json_object_new_object();
+    copy_pin(event, entry);
+    json_object_object_add(event, "call", json_object_new_int(index));
+    json_object_object_add(event, "status", json_object_new_string(status));
+    if (result) json_object_object_add(event, "result", json_object_get(result));
+    bool ok = emit(turn, "tool-status", event);
+    json_object_put(event);
+    return ok;
+}
+static ptr_status invoke(const ptr_config *config, json_object *entry, json_object *args,
+    const char *id, const char *correlation, int64_t deadline, const atomic_bool *cancelled, json_object **result)
+{
+    *result = NULL;
+    json_object *request = json_object_new_object();
+    copy_pin(request, entry);
+    json_object_object_add(request, "protocolVersion", json_object_new_int(2));
+    json_object_object_add(request, "requestId", json_object_new_string(id));
+    json_object_object_add(request, "correlationId", json_object_new_string(correlation));
+    json_object_object_add(request, "deadlineUnixMs", json_object_new_int64(ptr_registry_deadline(config, deadline)));
+    json_object_object_add(request, "arguments", json_object_get(args));
+    char *body = NULL;
+    ptr_status status = ptr_registry_invoke(config, json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN), deadline, cancelled, &body);
+    json_object_put(request);
+    if (status != PTR_OK) return status;
+    json_object *reply = agent_tool_parse(body, strlen(body));
+    free(body);
+    json_object *value = field(reply, "result");
+    if (!reply || json_object_object_length(reply) != 9 || !pin_valid(reply) || !same_pin(entry, reply) ||
+        integer(field(reply, "protocolVersion"), 2, 2) != 2 ||
+        !equals(field(reply, "requestId"), id) || !equals(field(reply, "correlationId"), correlation) ||
+        !equals(field(reply, "status"), "ok") || !has(reply, "errorCode") || field(reply, "errorCode") ||
+        !values_valid(field(entry, "resultSchema"), value) ||
+        strlen(json_object_to_json_string_ext(value, JSON_C_TO_STRING_PLAIN)) > 2048) status = PTR_PROTOCOL_ERROR;
+    else *result = json_object_get(value);
+    json_object_put(reply);
+    return status;
+}
+
+static int round_budget(json_object *request, int ctx, int remaining)
+{
+    const char *encoded = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
+    if (!encoded || strlen(encoded) >= (size_t)(ctx - CONTEXT_RESERVE)) return 0;
+    int available = ctx - (int)CONTEXT_RESERVE - (int)strlen(encoded);
+    return available < remaining ? available : remaining;
+}
+
+/* Results are flat and capped at 2048 encoded bytes. Numeric schemas
+ * have much smaller worst cases; string values may need double escaping
+ * when carried as the content of an Ollama tool message. */
+static int result_context_reserve(json_object *schema)
+{
+    int reserve = RESULT_ENVELOPE_RESERVE;
+    json_object_object_foreach(schema, key, kind) {
+        if (equals(kind, "string")) return RESULT_CONTEXT_RESERVE;
+        reserve += 2 * ((int)strlen(key) + 24);
+    }
+    return reserve;
+}
+
+/* Retain only the validated call, never arbitrary model fields or reasoning. */
+static void append_call(json_object *messages, const char *alias, json_object *args, const char *model_id)
+{
+    json_object *assistant = json_object_new_object(), *calls = json_object_new_array();
+    json_object *call = json_object_new_object(), *fn = json_object_new_object();
+    json_object_object_add(fn, "name", json_object_new_string(alias));
+    json_object_object_add(fn, "arguments", json_object_get(args));
+    json_object_object_add(call, "function", fn);
+    if (model_id) json_object_object_add(call, "id", json_object_new_string(model_id));
+    json_object_array_add(calls, call);
+    json_object_object_add(assistant, "role", json_object_new_string("assistant"));
+    json_object_object_add(assistant, "content", json_object_new_string(""));
+    json_object_object_add(assistant, "tool_calls", calls);
+    json_object_array_add(messages, assistant);
+}
+
+static void append_result(json_object *messages, const char *alias, json_object *result, const char *model_id)
+{
+    json_object *message = json_object_new_object();
+    json_object_object_add(message, "role", json_object_new_string("tool"));
+    json_object_object_add(message, "tool_name", json_object_new_string(alias));
+    if (model_id) json_object_object_add(message, "tool_call_id", json_object_new_string(model_id));
+    json_object_object_add(message, "content", json_object_new_string(
+        json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN)));
+    json_object_array_add(messages, message);
+}
+
+static bool model_id_used(json_object *messages, const char *id)
+{
+    if (!id) return false;
+    for (size_t i = 0; i < json_object_array_length(messages); ++i) {
+        json_object *message = json_object_array_get_idx(messages, i);
+        if (equals(field(message, "tool_call_id"), id)) return true;
+    }
+    return false;
+}
+
+/* Some Ollama templates put a leading reasoning delimiter in content even
+ * with think=false. Only normalize that reserved prefix; do not strip markup
+ * within a normal answer or expose a raw reasoning block to the client. */
+static const char *answer_without_think_prefix(const char *content)
+{
+    if (!content) return NULL;
+    const char *p = content;
+    while (*p && isspace((unsigned char)*p)) ++p;
+    const char open[] = "<think>", close[] = "</think>";
+    if (!strncmp(p, open, sizeof(open) - 1)) {
+        const char *end = strstr(p + sizeof(open) - 1, close);
+        const char *nested = strstr(p + sizeof(open) - 1, open);
+        if (!end || (nested && nested < end)) return NULL;
+        p = end + sizeof(close) - 1;
+    } else if (!strncmp(p, close, sizeof(close) - 1)) {
+        p += sizeof(close) - 1;
+    } else {
+        return *p && !strstr(p, close) ? content : NULL;
+    }
+
+    while (*p && isspace((unsigned char)*p)) ++p;
+    if (!*p || !strncmp(p, open, sizeof(open) - 1) ||
+        !strncmp(p, close, sizeof(close) - 1)) return NULL;
+    return p;
+}
+
+bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
+{
+    bool ok = false;
+    const char *reason = "invalid_prepared_request";
+    int round = 0, dispatched = 0;
+    json_object *request = agent_tool_parse(prepared, strlen(prepared)), *response = NULL, *catalog = NULL, *selected = NULL;
+    json_object *options = field(request, "options"), *messages = field(request, "messages");
+    int ctx = integer(field(options, "num_ctx"), 2048, 32768);
+    int remaining = integer(field(options, "num_predict"), 128, 8192), evaluated = 0;
+    int64_t now = ptr_mono_ms(), deadline = now + remaining_ms;
+    ptr_config config;
+    char correlation[PTR_ID_SIZE] = {0};
+    turn_state turn = {.sse = sse};
+    atomic_init(&turn.cancelled, false);
+    atomic_init(&turn.finished, false);
+    pthread_t watcher;
+    if (!request || ctx < 0 || remaining < 0 || now < 0 || remaining_ms <= 0 ||
+        !json_object_is_type(messages, json_type_array)) goto cleanup;
+    reason = "ptr_config";
+    ptr_status config_status = ptr_config_init(&config);
+    if (config_status != PTR_OK) {
+        log_warn("M3 PTR configuration rejected: status=%s", ptr_status_name(config_status));
+        goto cleanup;
+    }
+    reason = "correlation_id";
+    if (!uuid(correlation)) goto cleanup;
+    reason = "disconnect_watcher";
+    if (pthread_create(&watcher, NULL, watch_disconnect, &turn) != 0) goto cleanup;
+
+    ptr_status status;
+    json_object *scope = field(request, "_ptrScope");
+    reason = "scope_validation";
+    if (!agent_tool_scope_valid(scope)) goto stop;
+    reason = "ptr_discovery";
+    catalog = discover(&config, deadline, &turn.cancelled);
+    if (!catalog) goto stop;
+    reason = "capability_pin_mismatch";
+    if (!(selected = select_caps(scope, catalog))) goto stop;
+    json_object_object_del(request, "_ptrScope");
+    json_object_object_add(request, "stream", json_object_new_boolean(true));
+    json_object_object_add(request, "tools", schemas(selected));
+
+    for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS; calls++) {
+        round = calls + 1;
+        reason = "output_budget_exhausted";
+        if (remaining < 1) break;
+        reason = "cancelled";
+        if (atomic_load(&turn.cancelled)) break;
+        reason = "deadline";
+        if (ptr_mono_ms() >= deadline) break;
+        /* Leave room for a final answer if this round proposes a tool. */
+        int available = calls < AGENT_TOOL_MAX_CALLS && remaining > FOLLOWUP_RESERVE ?
+            remaining - FOLLOWUP_RESERVE : remaining;
+        json_object_object_add(options, "num_predict", json_object_new_int(available));
+        /* No fourth capability is advertised. A fourth proposal is still rejected. */
+        if (calls == AGENT_TOOL_MAX_CALLS) json_object_object_del(request, "tools");
+        reason = calls == 0 ? "initial_context_budget" : "followup_context_budget";
+        int round_limit = round_budget(request, ctx, available);
+        if (round_limit < 1) break;
+        json_object_object_add(options, "num_predict", json_object_new_int(round_limit));
+        reason = "model_exchange";
+        response = infer(request, &turn, deadline);
+        if (!response) break;
+        reason = "model_error";
+        if (has(response, "error")) break;
+        reason = "model_not_done";
+        if (!json_object_is_type(field(response, "done"), json_type_boolean) ||
+            !json_object_get_boolean(field(response, "done"))) break;
+        json_object *done_reason = field(response, "done_reason");
+        if (!equals(done_reason, "stop")) {
+            reason = equals(done_reason, "length") ? "model_output_limit" :
+                equals(done_reason, "tool_calls") ? "model_tool_calls_done_reason" :
+                !done_reason ? "model_missing_done_reason" : "model_other_done_reason";
+            break;
+        }
+        reason = "model_eval_count";
+        int used = integer(field(response, "eval_count"), 1, round_limit);
+        if (used < 0) break;
+        remaining -= used;
+        evaluated += used;
+        json_object *entry = NULL, *args = NULL;
+        char alias[24];
+        int proposal = proposal_checked(response, selected, &entry, &args, alias, &reason);
+        if (proposal < 0) break;
+        if (!proposal) {
+            const char *content = string(field(field(response, "message"), "content"));
+            reason = "model_empty_answer";
+            if (!content || !*content) break;
+            reason = "model_invalid_answer_prefix";
+            const char *answer = answer_without_think_prefix(content);
+            if (!answer) break;
+            json_object *frame = json_object_new_object(), *message = json_object_new_object();
+            json_object_object_add(message, "role", json_object_new_string("assistant"));
+            json_object_object_add(message, "content", json_object_new_string(answer));
+            json_object_object_add(frame, "message", message);
+            json_object_object_add(frame, "done", json_object_new_boolean(true));
+            json_object_object_add(frame, "done_reason", json_object_new_string("stop"));
+            json_object_object_add(frame, "eval_count", json_object_new_int(evaluated));
+            reason = "answer_event";
+            ok = emit(&turn, "usermessage-chk", frame);
+            json_object_put(frame);
+            break;
+        }
+        reason = "tool_call_limit";
+        if (calls == AGENT_TOOL_MAX_CALLS) break;
+        reason = "tool_followup_output_budget";
+        if (remaining < FOLLOWUP_RESERVE) break;
+        json_object *call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
+        const char *model_id = string(field(call, "id"));
+        reason = "proposal_duplicate_id";
+        if (model_id_used(messages, model_id)) break;
+        append_call(messages, alias, args, model_id);
+        /* Reserve the maximum escaped result and enough room for final inference.
+           Subsequent rounds recalculate their actual available context. */
+        reason = "tool_result_context_budget";
+        int result_reserve = result_context_reserve(field(entry, "resultSchema")) + FOLLOWUP_RESERVE;
+        if (round_budget(request, ctx, result_reserve) < result_reserve) break;
+        char id[PTR_ID_SIZE];
+        reason = "tool_running_event";
+        if (!uuid(id) || !tool_event(&turn, entry, calls + 1, "running", NULL)) break;
+        dispatched++;
+        log_info("M3 tool dispatch: correlation=%s call=%d", correlation, dispatched);
+        reason = "ptr_invocation";
+        json_object *result = NULL;
+        status = invoke(&config, entry, args, id, correlation, deadline, &turn.cancelled, &result);
+        if (status != PTR_OK) {
+            /* No retry. Independent bounded cancellation after ambiguous transport failure. */
+            if (status == PTR_TIMEOUT || status == PTR_CANCELLED || status == PTR_TRANSPORT) {
+                int64_t cancel_now = ptr_mono_ms();
+                if (cancel_now >= 0) (void)ptr_cancel(&config, id, cancel_now + 1000, NULL);
+            }
+            (void)tool_event(&turn, entry, calls + 1, "failed", NULL);
+            log_warn("M3 tool invocation failed: %s", ptr_status_name(status));
+            break;
+        }
+        append_result(messages, alias, result, model_id);
+        bool sent = tool_event(&turn, entry, calls + 1, "completed", result);
+        json_object_put(result);
+        json_object_put(response);
+        response = NULL;
+        reason = "tool_completed_event";
+        if (!sent) break;
+    }
+stop:
+    atomic_store(&turn.finished, true);
+    pthread_join(watcher, NULL);
+cleanup:
+    if (!ok) {
+        const char *serialized = request ? json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN) : NULL;
+        log_warn("M3 tool turn failed: stage=%s correlation=%s round=%d dispatched=%d context=%d remaining_output=%d request_bytes=%zu",
+            reason, correlation[0] ? correlation : "-", round, dispatched, ctx, remaining,
+            serialized ? strlen(serialized) : 0);
+    }
+    json_object_put(response);
+    json_object_put(request);
+    json_object_put(selected);
+    json_object_put(catalog);
+    return ok;
+}

@@ -15,7 +15,6 @@
 #include "redis_engine.h"
 #include "http.h"
 #include "ollama_utils.h"
-#include "tools_utils.h"
 #include "http_service.h"
 #include "relay_util.h"
 #include "redis_service.h"

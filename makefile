@@ -644,7 +644,7 @@ $(TMP_ROOT)/%.d: ;
 
 .PHONY : test/execution-structured
 test/execution-structured: | create_tree
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -lcurl -o $(TMP_ROOT)/execution_structured_test
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/execution.c src/agent_tools.c src/agent_round.c src/ptr_client.c src/log.c tests/execution_structured.c -Wl,--gc-sections -ljson-c -lcurl -lcrypto -o $(TMP_ROOT)/execution_structured_test
 	$(TMP_ROOT)/execution_structured_test
 
 .PHONY : test
@@ -859,3 +859,28 @@ vars:
 	@echo "LINKER_LIBS_EXT: $(LINKER_LIBS_EXT)"
 	@echo ""
 	@echo "LINKER_FLAGS: $(LINKER_FLAGS)"
+
+# M3.1 fixture-only PTR adapter checks (TLS loopback mock, not real sandbox).
+.PHONY: test/ptr
+test/ptr: | create_tree
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/ptr_unit.c -lcurl -o $(TMP_ROOT)/ptr_unit
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror src/ptr_client.c tests/ptr_smoke.c -lcurl -o $(TMP_ROOT)/ptr-smoke
+	$(TMP_ROOT)/ptr_unit
+	python3 tests/ptr_mtls_mock.py $(TMP_ROOT)/ptr-smoke
+
+.PHONY: test/plain-request
+test/plain-request: | create_tree
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror src/plain_request.c tests/plain_request.c -ljson-c -o $(TMP_ROOT)/plain_request_test
+	$(TMP_ROOT)/plain_request_test
+	! grep -RE 'execute_tool_argv|execute_model_tool|download_tool|apnd_toolsec2req|posix_spawnp|memory\.py' src
+	! grep -E '/app/(tools|python)' Dockerfile
+
+.PHONY: test/agent-tools
+test/agent-tools: | create_tree
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/agent_tools.c src/agent_round.c tests/agent_tools.c -Wl,--gc-sections -ljson-c -o $(TMP_ROOT)/agent_tools_test
+	$(TMP_ROOT)/agent_tools_test
+
+.PHONY: test/agent-loop
+test/agent-loop: | create_tree
+	$(CC) $(CFLAGS) -DPMR_AGENT_TEST -ffunction-sections -fdata-sections src/agent_tools.c src/agent_round.c src/ptr_client.c src/log.c tests/agent_loop.c -Wl,--gc-sections -ljson-c -lcurl -lcrypto -lpthread -o $(TMP_ROOT)/agent_loop_test
+	python3 tests/ptr_mtls_mock.py $(TMP_ROOT)/ptr-smoke $(TMP_ROOT)/agent_loop_test

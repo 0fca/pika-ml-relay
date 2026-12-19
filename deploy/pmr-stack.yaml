@@ -1,0 +1,147 @@
+# Pika ML Relay (PMR) - Docker Swarm deployment template
+# Based on pika-ml-relay main (73b1d4d), Dockerfile and src/cli.c.
+# Deploy from a Swarm manager. Set PMR_IMAGE (prefer an immutable digest),
+# PMR_APP_NETWORK (existing network shared with Pika Chat API), and the
+# existing PMR_PROVIDER_*_URL values if used.
+#
+# Before deployment:
+#   docker network inspect ptr_internal  # overlay, internal=true, encrypted
+#   docker secret ls                     # pmr_ptr_ca, pmr_ptr_cert, pmr_ptr_key
+# Create pmr_execution_secret from the EXACT existing shared execution secret
+# used by Pika Chat API (not a new random value unless both sides are rotated).
+#   docker secret create pmr_execution_secret /secure/path/to/existing-secret
+# Do not store plaintext secrets in this manifest or Portainer variables.
+#
+# Use test-only PTR credentials during M3.1 acceptance. Local tool execution
+# was removed from PMR; PTR availability does not enable model dispatch.
+# Deploy the adapter-compatible image before enabling PTR.
+# No host-published port: use pmr:3000 on the shared application overlay.
+# Current Ollama endpoint is compile-time in src/relay_client.h; ensure it
+# remains reachable from the chosen node via the application network.
+
+version: "3.8"
+
+services:
+  pmr:
+    image: "${PMR_IMAGE:?Set PMR_IMAGE to your PMR image}"
+    # Retain current image UID for ordinary PMR operation; separate hardening
+    # of PMR itself is outside this migration.
+    working_dir: /app
+    # Current PMR reads the execution secret from getenv(), not a *_FILE
+    # variable. Import it only in the container; preserve Dockerfile flags.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        PMR_EXECUTION_SECRET="$$(cat /run/secrets/pmr_execution_secret)"
+        export PMR_EXECUTION_SECRET
+        exec /app/tmp/pika_ml_relay "$$@"
+      - pmr
+    command:
+      - "-w=1"
+      - "-t=8"
+      - "-cfg=/app/config.json"
+      - "-ping=5"
+      - "-llog=1"
+      - "-www=/app/www"
+      - "-v"
+    environment:
+      PORT: "3000"
+      PMR_PROVIDER_NOTE_URL: "${PMR_PROVIDER_NOTE_URL:-}"
+      PMR_PROVIDER_LIBRARY_URL: "${PMR_PROVIDER_LIBRARY_URL:-}"
+      PMR_PROVIDER_CORE_URL: "${PMR_PROVIDER_CORE_URL:-}"
+      # Keep existing provider CA/client-cert configuration separate from PTR.
+      # If provider mTLS is used today, retain those mounts and set these paths:
+      PMR_PROVIDER_CA_FILE: "${PMR_PROVIDER_CA_FILE:-}"
+      PMR_PROVIDER_CLIENT_CERT: "${PMR_PROVIDER_CLIENT_CERT:-}"
+      PMR_PROVIDER_CLIENT_KEY: "${PMR_PROVIDER_CLIENT_KEY:-}"
+      # PTR adapter configuration.
+      PMR_PTR_ENABLED: "${PMR_PTR_ENABLED:-false}"
+      PMR_PTR_URL: "https://ptr:8443"
+      PMR_PTR_CA_FILE: /run/secrets/pmr_ptr_ca
+      PMR_PTR_CLIENT_CERT: /run/secrets/pmr_ptr_cert
+      PMR_PTR_CLIENT_KEY: /run/secrets/pmr_ptr_key
+      PMR_PTR_CONNECT_TIMEOUT_MS: "1000"
+      PMR_PTR_REQUEST_TIMEOUT_MS: "7000"
+    secrets:
+      - source: pmr_execution_secret
+        target: pmr_execution_secret
+        mode: 0400
+      - source: pmr_ptr_ca
+        target: pmr_ptr_ca
+        mode: 0400
+      - source: pmr_ptr_cert
+        target: pmr_ptr_cert
+        mode: 0400
+      - source: pmr_ptr_key
+        target: pmr_ptr_key
+        mode: 0400
+    networks:
+      pmr_app:
+        aliases:
+          - pmr
+      ptr_internal: {}
+    volumes:
+      - pmr_logs:/app/log
+      # Do not mount tools or Python script directories in PMR.
+    # No published ports by default. If Chat API cannot join pmr_app, plan a
+    # restricted ingress separately; do not expose this service publicly.
+    deploy:
+      replicas: 1
+      # Optional: pin to the existing node if using node-local data/logs.
+      # PMR does not need the ptr_sandbox label (only PTR requires it).
+      # placement:
+      #   constraints:
+      #     - node.hostname == lab-srv
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+        reservations:
+          memory: 128M
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+        window: 60s
+      update_config:
+        parallelism: 1
+        order: stop-first
+        failure_action: rollback
+      rollback_config:
+        parallelism: 1
+        order: stop-first
+    stop_grace_period: 30s
+    # /models is a real PMR route. Python ships in the current base image.
+    # TCP-only health check avoids triggering model/knowledge provider calls.
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 3000), 2).close()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+networks:
+  pmr_app:
+    external: true
+    name: "${PMR_APP_NETWORK:?Set shared Pika Chat API overlay network name}"
+  ptr_internal:
+    external: true
+
+secrets:
+  pmr_execution_secret:
+    external: true
+  pmr_ptr_ca:
+    external: true
+  pmr_ptr_cert:
+    external: true
+  pmr_ptr_key:
+    external: true
+
+volumes:
+  pmr_logs:
+    driver: local
