@@ -58,10 +58,18 @@ int main(void)
 {
     const char *invalid_utf8[] = {
         "{\"text\":\"\xc0\xaf\"}", "{\"text\":\"\xed\xa0\x80\"}",
-        "{\"text\":\"\xf4\x90\x80\x80\"}", "{\"text\":\"\xe2\x82\"}"
+        "{\"text\":\"\xf4\x90\x80\x80\"}", "{\"text\":\"\xe2\x82\"}",
+        "{\"text\":\"\xe0\x80\x80\"}", "{\"text\":\"\xf0\x80\x80\x80\"}",
+        "{\"text\":\"\x80\"}", "{\"text\":\"\xf5\x80\x80\x80\"}",
+        "{\"\xed\xbf\xbf\":1}"
     };
     for (size_t i = 0; i < sizeof(invalid_utf8)/sizeof(invalid_utf8[0]); ++i)
         check(!agent_tool_parse(invalid_utf8[i], strlen(invalid_utf8[i])), "invalid UTF-8 rejected");
+    const char *valid_utf8 = "{\"text\":\"\xc2\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf"
+                             "\xee\x80\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf\"}";
+    json_object *valid = agent_tool_parse(valid_utf8, strlen(valid_utf8));
+    check(valid != NULL, "valid UTF-8 boundaries accepted");
+    json_object_put(valid);
     test_round_stream();
     json_object *catalog = json_tokener_parse("{\"protocolVersion\":2,\"capabilities\":[]}");
     check(agent_tool_catalog_valid(catalog), "legacy catalog");

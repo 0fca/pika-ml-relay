@@ -299,9 +299,32 @@ done:
     return ok;
 }
 
+static bool valid_utf8(const char *data, size_t length)
+{
+    for (size_t i = 0; i < length;) {
+        unsigned char c = (unsigned char)data[i++];
+        unsigned code = c, extra = 0, minimum = 0;
+        if (c < 0x80) continue;
+        if (c >= 0xc2 && c <= 0xdf) { code = c & 31; extra = 1; minimum = 0x80; }
+        else if (c >= 0xe0 && c <= 0xef) { code = c & 15; extra = 2; minimum = 0x800; }
+        else if (c >= 0xf0 && c <= 0xf4) { code = c & 7; extra = 3; minimum = 0x10000; }
+        else return false;
+        if (extra > length - i) return false;
+        while (extra--) {
+            unsigned char b = (unsigned char)data[i++];
+            if ((b & 0xc0) != 0x80) return false;
+            code = (code << 6) | (b & 63);
+        }
+        if (code < minimum || code > 0x10ffff ||
+            (code >= 0xd800 && code <= 0xdfff)) return false;
+    }
+    return true;
+}
+
 json_object *agent_tool_parse(const char *data, size_t length)
 {
-    if (!data || !length || length > INT_MAX || memchr(data, 0, length)) return NULL;
+    if (!data || !length || length > INT_MAX || memchr(data, 0, length) ||
+        !valid_utf8(data, length)) return NULL;
     json_tokener *tok = json_tokener_new_ex(24);
     if (!tok) return NULL;
     json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
