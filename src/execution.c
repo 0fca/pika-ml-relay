@@ -837,8 +837,8 @@ char *execution_prepare(const char *body, size_t length, http_sse_s *sse, long *
     *source_count = json_object_array_length(citations);
     em_observe(EM_EVIDENCE, EM_TURN, !count ? EM_NOT_REQUESTED : !complete ? EM_PARTIAL :
         *source_count ? EM_OK : EM_EMPTY, *source_count ? encoded_bytes(evidence) : 0);
-    log_info("Execution V1 policy: profile=%s structured=%d num_ctx=%d num_predict=%d temperature=%.2f repeat_penalty=%.2f sources=%zu retrieval_complete=%d context_questions=%zu",
-        profile->id, *structured, ctx, predict, *structured ? 0.0 : profile->temperature, profile->repeat_penalty, *source_count, complete, context_count);
+    log_info("Execution V1 policy: profile=%s structured=%d num_ctx=%d num_predict=%d temperature=%.2f repeat_penalty=%.2f sources=%zu retrieval_complete=%d context_questions=%zu history_pairs=%zu",
+        profile->id, *structured, ctx, predict, *structured ? 0.0 : profile->temperature, profile->repeat_penalty, *source_count, complete, context_count, (json_object_array_length(history) - first) / 2);
     *remaining_ms = (long)remaining;
 cleanup:
     for (size_t i = 0; i < MAX_PROVIDERS; i++) if (results[i]) json_object_put(results[i]);
