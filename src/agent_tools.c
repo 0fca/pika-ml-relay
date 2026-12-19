@@ -658,8 +658,9 @@ static const char *answer_without_think_prefix(const char *content)
     return p;
 }
 
-bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
+bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, const char **failure_code)
 {
+    if (failure_code) *failure_code = NULL;
     bool ok = false;
     const char *reason = "invalid_prepared_request";
     int round = 0, dispatched = 0;
@@ -740,6 +741,8 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             !json_object_get_boolean(field(response, "done"))) break;
         json_object *done_reason = field(response, "done_reason");
         if (!equals(done_reason, "stop")) {
+            if (failure_code && equals(done_reason, "length"))
+                *failure_code = dispatched ? "PMR_TOOL_FOLLOWUP_OUTPUT_LIMIT" : "PMR_TOOL_INITIAL_OUTPUT_LIMIT";
             reason = equals(done_reason, "length") ? "model_output_limit" :
                 equals(done_reason, "tool_calls") ? "model_tool_calls_done_reason" :
                 !done_reason ? "model_missing_done_reason" : "model_other_done_reason";

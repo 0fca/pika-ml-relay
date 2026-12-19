@@ -279,9 +279,10 @@ static void *rag_worker(void *arg)
         }
     }
     if (stream->tool_mode) {
-        bool ok = agent_tools_run(stream->request, stream->sse, remaining_ms);
+        const char *failure_code = NULL;
+        bool ok = agent_tools_run(stream->request, stream->sse, remaining_ms, &failure_code);
         if (!ok) {
-            const char *error = "Read-only tool execution or inference failed.";
+            const char *error = failure_code ? failure_code : "Read-only tool execution or inference failed.";
             rag_emit(stream, "errmessage", error, strlen(error));
         }
         em_finish(ok ? EM_OK : http_sse2uuid(stream->sse) == -1 ? EM_CANCELLED : EM_FAILED);

@@ -44,8 +44,10 @@ int main(void)
     if (budget) json_object_object_add(json_object_object_get(request, "options"), "num_predict", json_object_new_int(atoi(budget)));
     if (!em_configure()) return 2;
     em_begin(em_now());
+    const char *failure_code = NULL;
     bool ok = agent_tools_run(json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN), NULL,
-        getenv("PMR_TEST_TIMEOUT") ? 1000 : 10000);
+        getenv("PMR_TEST_TIMEOUT") ? 1000 : 10000, &failure_code);
+    if (failure_code) fprintf(stderr, "failure_code=%s\n", failure_code);
     em_finish(ok ? EM_OK : atomic_load(&disconnected) ? EM_CANCELLED : EM_FAILED);
     char *metrics = em_render();
     if (metrics) { fputs(metrics, stdout); free(metrics); }

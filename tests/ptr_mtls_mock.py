@@ -238,10 +238,10 @@ def main():
                         records.append(dict(message=message, done=False))
                         if self.server.scenario not in ("truncated", "thinking_truncated"):
                             budget_case = self.server.scenario in ("budget_2048", "budget_4096")
-                            length = self.server.scenario == "length" or (
+                            length = self.server.scenario in ("length", "initial_limit_3072") or (
                                 self.server.scenario == "budget_2048" and self.server.rounds == 2)
                             eval_count = 896 if budget_case and self.server.rounds == 1 else (
-                                q["options"]["num_predict"] if length and budget_case else 1300 if budget_case else 10)
+                                q["options"]["num_predict"] if length and (budget_case or self.server.scenario == "initial_limit_3072") else 1300 if budget_case else 10)
                             terminal = dict(message={"role": "assistant", "content": ""}, done=True,
                                 done_reason="length" if length else "stop", eval_count=eval_count,
                                 eval_duration=1000000)
@@ -265,7 +265,7 @@ def main():
                 try:
                     for scenario, expected, calls in (("normal", True, 1), ("multi", True, 2), ("stale", False, 0),
                         ("unknown", False, 0), ("extra", False, 0), ("limit", False, 3),
-                        ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("small_context", False, 0),
+                        ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("initial_limit_3072", False, 0), ("small_context", False, 0),
                         ("think_prefix", True, 1), ("think_close", True, 1), ("think_unclosed", False, 1),
                         ("id", True, 1), ("invalid_id", False, 0), ("duplicate_id", False, 1),
                         ("thinking", True, 1), ("thinking_truncated", False, 0), ("unexpected_thinking", False, 0),
@@ -284,6 +284,8 @@ def main():
                                 ({"PMR_TEST_BUDGET": scenario.split("_")[1],
                                   "PMR_EXECUTION_METRICS_LOG_ENABLED": "true", "PMR_PROMETHEUS_METRICS_ENABLED": "true"}
                                  if scenario.startswith("budget_") else {}) |
+                                ({"PMR_TEST_BUDGET":"3072", "PMR_EXECUTION_METRICS_LOG_ENABLED":"true",
+                                  "PMR_PROMETHEUS_METRICS_ENABLED":"true"} if scenario == "initial_limit_3072" else {}) |
                                 ({"PMR_TEST_QUESTION": "Count code points; return only the number."}
                                  if scenario == "number_only" else
                                  {"PMR_TEST_QUESTION": json.dumps({"question":"Count code points; return only the number.",
@@ -306,6 +308,14 @@ def main():
                             assert "remaining_before=" in proc.stderr
                             if scenario == "budget_2048":
                                 assert 'pmr_execution_model_output_limit_total{phase="post_tool",outcome="failed"} 1' in proc.stdout
+                        if scenario in ("length", "initial_limit_3072"):
+                            assert "failure_code=PMR_TOOL_INITIAL_OUTPUT_LIMIT" in proc.stderr
+                            assert ollama.rounds == 1
+                        if scenario == "initial_limit_3072":
+                            assert 'pmr_execution_model_generated_tokens_total{phase="initial",outcome="failed"} 2304' in proc.stdout
+                            assert "remaining_after=768" in proc.stderr
+                        if scenario == "budget_2048":
+                            assert "failure_code=PMR_TOOL_FOLLOWUP_OUTPUT_LIMIT" in proc.stderr
                         if scenario in ("thinking", "thinking_truncated"):
                             assert '"thinking":"Typed thinking "' in proc.stdout
                             assert '"thinking":"chunk"' in proc.stdout
@@ -335,6 +345,7 @@ def main():
                                 "wrong_result": "ptr_invocation",
                                 "unsupported": "model_exchange",
                                 "length": "model_output_limit",
+                                "initial_limit_3072": "model_output_limit",
                                 "small_context": "tool_result_context_budget",
                                 "think_unclosed": "model_invalid_answer_prefix",
                                 "invalid_id": "proposal_call_shape",
