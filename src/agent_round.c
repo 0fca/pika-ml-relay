@@ -124,7 +124,7 @@ json_object *agent_round_finish(agent_round *round)
     json_object_object_add(message, "content", json_object_new_string_len(round->content, (int)round->content_length));
     if (round->calls) json_object_object_add(message, "tool_calls", json_object_get(round->calls));
     json_object_object_add(result, "message", message);
-    const char *fields[] = {"done", "done_reason", "eval_count"};
+    const char *fields[] = {"done", "done_reason", "eval_count", "prompt_eval_count", "prompt_eval_duration", "eval_duration", "load_duration"};
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
         json_object *value;
         if (field(round->terminal, fields[i], &value)) json_object_object_add(result, fields[i], json_object_get(value));

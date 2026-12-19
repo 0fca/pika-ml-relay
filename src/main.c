@@ -1,5 +1,7 @@
 #include "main.h"
 #include "ptr_client.h"
+#include "execution_metrics.h"
+#include <pthread.h>
 
 #define DEFAULT_AWAIT_MS 10
 #define DEFAULT_TIMEOUT DEFAULT_AWAIT_MS * 10
@@ -104,6 +106,14 @@ int contains_substring(const char *haystack, const char *needle) {
     return strstr(haystack, needle) != NULL ? 1 : 0;
 }
 
+static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void lock_log(bool locked, void *unused)
+{
+    (void)unused;
+    if (locked) pthread_mutex_lock(&log_mutex);
+    else pthread_mutex_unlock(&log_mutex);
+}
+
 void initialize_log()
 {
   FILE *log_fp;
@@ -121,7 +131,8 @@ void initialize_log()
   {
     log_level = LOG_INFO;
   }
-  log_add_fp(log_fp, log_level);
+  log_set_lock(lock_log, NULL);
+  if (log_fp) log_add_fp(log_fp, log_level);
   log_set_level(log_level);
   log_set_quiet(fio_cli_get_bool("-q"));
   free(fname);
@@ -161,6 +172,10 @@ int main(int argc, char const *argv[])
     return 1;
   }
 
+  if (!em_configure() || (em_prometheus_enabled() && fio_cli_get_i("-w") != 1)) {
+    log_error("Invalid execution metrics configuration (switches require true/false; exporter requires -w=1)");
+    return 1;
+  }
   check_ptr_startup();
   initialize_redis();
 

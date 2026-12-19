@@ -1,6 +1,7 @@
 #include "main.h"
 #include "execution.h"
 #include "agent_tools.h"
+#include "execution_metrics.h"
 #include "plain_request.h"
 #include <openssl/crypto.h>
 #include <stdint.h>
@@ -163,6 +164,9 @@ typedef struct {
     bool tool_mode;
     size_t source_count;
     size_t output_bytes;
+    size_t answer_bytes;
+    int64_t accepted;
+    json_object *terminal;
 } rag_stream_t;
 
 static int rag_emit(rag_stream_t *stream, const char *event, const char *data, size_t len)
@@ -205,6 +209,17 @@ static bool rag_record(rag_stream_t *stream)
     if (error || !valid) return false;
     if (rag_emit(stream, "usermessage-chk", stream->line, stream->used) != 0)
         return false;
+    if (stream->execution && em_enabled()) {
+        json_object *root = agent_tool_parse(stream->line, stream->used), *message = NULL, *value = NULL;
+        if (root && json_object_object_get_ex(root, "message", &message)) {
+            if (json_object_object_get_ex(message, "thinking", &value) &&
+                json_object_is_type(value, json_type_string) && json_object_get_string_len(value)) em_thinking();
+            if (json_object_object_get_ex(message, "content", &value) &&
+                json_object_is_type(value, json_type_string)) stream->answer_bytes += json_object_get_string_len(value);
+        }
+        if (done) stream->terminal = root;
+        else json_object_put(root);
+    }
     stream->done = done;
     stream->used = 0;
     return true;
@@ -247,6 +262,7 @@ static void *rag_worker(void *arg)
     rag_stream_t *stream = arg;
     long remaining_ms = 240000;
     if (stream->execution) {
+        em_begin(stream->accepted);
         size_t length = strlen(stream->request);
         char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms, &stream->structured, &stream->source_count, &stream->tool_mode);
         OPENSSL_cleanse(stream->request, length);
@@ -255,6 +271,7 @@ static void *rag_worker(void *arg)
         if (!prepared) {
             const char *error = "Knowledge retrieval or context preparation failed.";
             rag_emit(stream, "errmessage", error, strlen(error));
+            em_finish(http_sse2uuid(stream->sse) == -1 ? EM_CANCELLED : EM_FAILED);
             http_sse_free(stream->sse);
             execution_release_slot();
             free(stream);
@@ -262,15 +279,26 @@ static void *rag_worker(void *arg)
         }
     }
     if (stream->tool_mode) {
-        if (!agent_tools_run(stream->request, stream->sse, remaining_ms)) {
+        bool ok = agent_tools_run(stream->request, stream->sse, remaining_ms);
+        if (!ok) {
             const char *error = "Read-only tool execution or inference failed.";
             rag_emit(stream, "errmessage", error, strlen(error));
         }
+        em_finish(ok ? EM_OK : http_sse2uuid(stream->sse) == -1 ? EM_CANCELLED : EM_FAILED);
         free(stream->request);
         http_sse_free(stream->sse);
         execution_release_slot();
         free(stream);
         return NULL;
+    }
+    int64_t model_start = em_now();
+    int budget = -1;
+    if (stream->execution && em_enabled()) {
+        json_object *root = agent_tool_parse(stream->request, strlen(stream->request)), *opts = NULL, *value = NULL;
+        if (root && json_object_object_get_ex(root, "options", &opts) &&
+            json_object_object_get_ex(opts, "num_predict", &value) && json_object_is_type(value, json_type_int))
+            budget = json_object_get_int(value);
+        json_object_put(root);
     }
     CURL *curl = curl_easy_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
@@ -294,10 +322,19 @@ static void *rag_worker(void *arg)
         result = curl_easy_perform(curl);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
         if (stream->structured) {
+            if (stream->execution && em_enabled() && result == CURLE_OK && status == 200)
+                stream->terminal = agent_tool_parse(stream->line, stream->used);
             if (result == CURLE_OK && status == 200 && !stream->failed) {
                 char *frame = execution_structured_answer(stream->line, stream->used, stream->source_count);
                 if (frame) {
                     stream->done = rag_emit(stream, "usermessage-chk", frame, strlen(frame)) == 0;
+                    if (stream->done && em_enabled()) {
+                        json_object *normalized = agent_tool_parse(frame, strlen(frame)), *message = NULL, *value = NULL;
+                        if (normalized && json_object_object_get_ex(normalized, "message", &message) &&
+                            json_object_object_get_ex(message, "content", &value) && json_object_is_type(value, json_type_string))
+                            stream->answer_bytes = json_object_get_string_len(value);
+                        json_object_put(normalized);
+                    }
                     free(frame);
                 }
                 if (!stream->done) {
@@ -314,6 +351,24 @@ static void *rag_worker(void *arg)
         if (!stream->done) rag_emit(stream, "errmessage", error, strlen(error));
     } else {
         log_info("RAG Ollama stream completed.");
+    }
+    if (stream->execution && em_enabled()) {
+        json_object *reason = NULL, *count = NULL;
+        bool stopped = stream->terminal && json_object_object_get_ex(stream->terminal, "done_reason", &reason) &&
+            json_object_is_type(reason, json_type_string) && json_object_get_string_len(reason) == 4 &&
+            !strcmp(json_object_get_string(reason), "stop");
+        em_outcome outcome = http_sse2uuid(stream->sse) == -1 ? EM_CANCELLED :
+            result == CURLE_OPERATION_TIMEDOUT ? EM_TIMEOUT :
+            stream->done && !stream->failed && result == CURLE_OK && status == 200 && stopped ? EM_OK : EM_FAILED;
+        int used = -1;
+        if (stream->terminal && json_object_object_get_ex(stream->terminal, "eval_count", &count) &&
+            json_object_is_type(count, json_type_int) && json_object_get_int64(count) >= 0 &&
+            json_object_get_int64(count) <= budget) used = json_object_get_int(count);
+        if (curl && headers && stream->line) em_round(EM_INITIAL, outcome, model_start, budget, budget, 0,
+            budget, false, used >= 0 ? budget-used : -1, stream->terminal);
+        if (outcome == EM_OK) em_observe(EM_ANSWER, EM_TURN, EM_OK, stream->answer_bytes);
+        em_finish(outcome);
+        json_object_put(stream->terminal);
     }
     if (curl) curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
@@ -332,6 +387,7 @@ static bool start_stream(http_sse_s *sse, const char *request, bool execution)
     stream->request = strdup(request);
     if (!stream->request) { free(stream); return false; }
     stream->execution = execution;
+    stream->accepted = execution && em_enabled() ? em_now() : -1;
     stream->sse = http_sse_dup(sse);
     if (!stream->sse) { free(stream->request); free(stream); return false; }
     pthread_t thread;
