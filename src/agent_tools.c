@@ -711,7 +711,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         if (!(selected = select_caps(scope, catalog))) goto stop;
     } else selected = json_object_new_array();
     if (knowledge) {
-        knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents for the current contextual question. Call only for fresh source facts. No arguments.\",\"inputSchema\":{}}");
+        knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents for the current contextual question. Call when explicitly asked to search or when source facts are missing. No arguments.\",\"inputSchema\":{}}");
         if (!knowledge_entry) goto stop;
         json_object_array_add(selected, json_object_get(knowledge_entry));
     }

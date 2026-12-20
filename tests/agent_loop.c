@@ -55,6 +55,20 @@ int main(void)
             "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":4096,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60}}";
         long left = 0; bool structured = false, tools = false; size_t sources = 0;
         json_object *root = json_tokener_parse(body);
+        const char *history_prompt = getenv("PMR_TEST_HISTORY_PROMPT");
+        if (history_prompt) {
+            int length = atoi(history_prompt);
+            if (length < 1 || length > 16000) return 2;
+            char *prompt = malloc((size_t)length + 1);
+            if (!prompt) return 2;
+            memset(prompt, 'x', (size_t)length);
+            prompt[length] = 0;
+            json_object_object_add(root, "systemPrompt", json_object_new_string(prompt));
+            free(prompt);
+            if (!getenv("PMR_TEST_NO_HISTORY")) json_object_object_add(root, "history", json_tokener_parse(
+                "[{\"role\":\"user\",\"content\":\"Find the firmware version.\"},"
+                "{\"role\":\"assistant\",\"content\":\"The example version is test333 [S1].\"}]"));
+        }
         if (getenv("PMR_TEST_DEFERRED_PTR"))
             json_object_object_add(root, "toolScope", json_object_get(json_object_object_get(request, "_ptrScope")));
         const char *wire = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);

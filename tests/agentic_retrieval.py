@@ -48,7 +48,11 @@ with tempfile.TemporaryDirectory() as directory:
                 assert len(q["tools"]) == 1
                 tool = q["tools"][0]["function"]
                 assert "Search the authorized" in tool["description"]
-            if self.server.scenario == "direct":
+            if self.server.scenario in ("history", "adaptive", "history_search"):
+                assert q["messages"][1]["role"] == "user"
+                assert q["messages"][2] == {"role": "assistant", "content": "The example version is test333 [S1]."}
+                assert len(wire) + 512 + q["options"]["num_predict"] <= 8192
+            if self.server.scenario in ("direct", "history", "adaptive"):
                 message = {"role": "assistant", "content": "Direct answer"}
             elif self.server.rounds == 1 or self.server.scenario == "repeat":
                 name = "ptr_tool_1"
@@ -73,10 +77,16 @@ with tempfile.TemporaryDirectory() as directory:
         for t in threads: t.start()
         try:
             for scenario, expected, calls in (("direct", True, 0), ("search", True, 1),
-                    ("empty", True, 1), ("denied", False, 1), ("arguments", False, 0), ("repeat", False, 1)):
+                    ("empty", True, 1), ("denied", False, 1), ("arguments", False, 0), ("repeat", False, 1),
+                    ("history_first", True, 1), ("history", True, 0), ("adaptive", True, 0), ("history_search", True, 1),
+                    ("too_large", False, 0)):
                 provider.scenario = model.scenario = scenario
                 provider.calls = model.rounds = 0
+                history_prompt = {"history_first": "1561", "history": "1561", "adaptive": "3600", "history_search": "2050",
+                                  "too_large": "7000"}.get(scenario)
                 run = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=15, env={**os.environ,
+                    **({"PMR_TEST_HISTORY_PROMPT": history_prompt} if history_prompt else {}),
+                    **({"PMR_TEST_NO_HISTORY": "1"} if scenario == "history_first" else {}),
                     "PMR_TEST_DEFERRED": "1", "PMR_PTR_ENABLED": "false",
                     "PMR_PROVIDER_NOTE_URL": f"https://localhost:{provider.server_port}/evidence",
                     "PMR_PROVIDER_CA_FILE": str(p / "cert.pem"),
@@ -86,7 +96,13 @@ with tempfile.TemporaryDirectory() as directory:
                 assert ('"done":true' in run.stdout) == expected, (scenario, run.stdout)
                 if expected:
                     assert run.stdout.count("knowledge-sources ") == 1, run.stdout
-                    assert ('"retrievalAttempted":false' in run.stdout) == (scenario == "direct")
+                    assert ('"retrievalAttempted":false' in run.stdout) == (scenario in ("direct", "history", "adaptive"))
+                if scenario in ("history", "adaptive", "history_search"):
+                    assert "history_pairs_received=1 history_pairs_replayed=1" in run.stderr, run.stderr
+                if scenario == "adaptive":
+                    assert "on-demand prompt allocation:" in run.stderr, run.stderr
+                if scenario == "too_large":
+                    assert model.rounds == 0 and "stage=context_budget" in run.stderr, run.stderr
                 print(scenario, "passed")
         finally:
             provider.shutdown()
