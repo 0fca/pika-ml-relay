@@ -1,0 +1,94 @@
+"""One query-bound, on-demand evidence round: no PTR or credential in model input."""
+import http.server
+import json
+import os
+import pathlib
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+
+with tempfile.TemporaryDirectory() as directory:
+    p = pathlib.Path(directory)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-keyout", str(p / "key.pem"), "-out", str(p / "cert.pem")],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def send(handler, obj, code=200):
+        data = (json.dumps(obj) + "\n").encode()
+        handler.send_response(code)
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.server.calls += 1
+            q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert q["question"] == "What is the login?"
+            assert self.headers["Authorization"] == "Bearer ng1.opaque"
+            if self.server.scenario == "denied":
+                return send(self, {}, 403)
+            evidence = [] if self.server.scenario == "empty" else [
+                {"source": "fixture", "title": "Synthetic note", "text": "Demo login test333.",
+                 "noteId": "00000000-0000-0000-0000-000000000002"}]
+            return send(self, {"evidence": evidence, "retrievalComplete": True})
+
+    class Model(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            wire = self.rfile.read(int(self.headers["Content-Length"]))
+            assert b"ng1.opaque" not in wire and b"_knowledgeRequest" not in wire
+            q = json.loads(wire)
+            self.server.rounds += 1
+            assert q["think"] is False
+            if self.server.rounds == 1:
+                assert provider.calls == 0
+                assert len(q["tools"]) == 1
+                tool = q["tools"][0]["function"]
+                assert "Search the authorized" in tool["description"]
+            if self.server.scenario == "direct":
+                message = {"role": "assistant", "content": "Direct answer"}
+            elif self.server.rounds == 1 or self.server.scenario == "repeat":
+                name = "ptr_tool_1"
+                args = {"query": "widen scope"} if self.server.scenario == "arguments" else {}
+                message = {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": name, "arguments": args}}]}
+            else:
+                assert provider.calls == 1
+                result = json.loads(q["messages"][-1]["content"])
+                assert result["retrievalComplete"] is True
+                assert bool(result["evidence"]) == (self.server.scenario != "empty")
+                assert not q["tools"]
+                message = {"role": "assistant", "content": "Verified answer"}
+            send(self, {"message": message, "done": True, "done_reason": "stop", "eval_count": 8})
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider, \
+         http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(p / "cert.pem", p / "key.pem")
+        provider.socket = ctx.wrap_socket(provider.socket, server_side=True)
+        threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (provider, model)]
+        for t in threads: t.start()
+        try:
+            for scenario, expected, calls in (("direct", True, 0), ("search", True, 1),
+                    ("empty", True, 1), ("denied", False, 1), ("arguments", False, 0), ("repeat", False, 1)):
+                provider.scenario = model.scenario = scenario
+                provider.calls = model.rounds = 0
+                run = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=15, env={**os.environ,
+                    "PMR_TEST_DEFERRED": "1", "PMR_PTR_ENABLED": "false",
+                    "PMR_PROVIDER_NOTE_URL": f"https://localhost:{provider.server_port}/evidence",
+                    "PMR_PROVIDER_CA_FILE": str(p / "cert.pem"),
+                    "PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{model.server_port}/api/chat"})
+                assert (run.returncode == 0) == expected, (scenario, run.stdout, run.stderr)
+                assert provider.calls == calls, (scenario, provider.calls)
+                assert ('"done":true' in run.stdout) == expected, (scenario, run.stdout)
+                if expected:
+                    assert run.stdout.count("knowledge-sources ") == 1, run.stdout
+                    assert ('"retrievalAttempted":false' in run.stdout) == (scenario == "direct")
+                print(scenario, "passed")
+        finally:
+            provider.shutdown()
+            model.shutdown()
+            for t in threads: t.join()

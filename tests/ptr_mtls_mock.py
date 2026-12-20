@@ -72,6 +72,12 @@ def main():
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/evidence":
+                    self.server.evidence_calls += 1
+                    assert json.loads(body)["question"] == "What is the login?"
+                    assert self.headers["Authorization"] == "Bearer ng1.opaque"
+                    return self.respond({"evidence":[{"source":"fixture","title":"Synthetic note","text":"Demo login","noteId":"00000000-0000-0000-0000-000000000002"}],
+                                         "retrievalComplete":True})
                 if self.path == "/internal/v2/publications":
                     assert self.headers["X-PTR-Publication-Secret"] == "a"*64
                     assert json.loads(body) == {"artifact": "cHJpbnQoMSk="}
@@ -184,7 +190,19 @@ def main():
                             tool["name"] = "ptr_tool_2"
                         if self.server.scenario == "multi" and self.server.rounds == 2:
                             tool["name"] = "ptr_tool_2"
-                        if self.server.scenario == "direct":
+                        if self.server.scenario.startswith("agentic_"):
+                            assert "_knowledgeRequest" not in q and "ng1.opaque" not in json.dumps(q)
+                            sequence = {"agentic_tool_only": [1], "agentic_search_tool": [3, 1],
+                                        "agentic_tool_search": [1, 3]}[self.server.scenario]
+                            if self.server.rounds == 1:
+                                assert server.evidence_calls == 0
+                            if self.server.rounds <= len(sequence):
+                                choice = sequence[self.server.rounds - 1]
+                                tool = {"name": f"ptr_tool_{choice}", "arguments": {} if choice == 3 else {"text": "Ł😀\n"}}
+                                message = {"role": "assistant", "content": "", "tool_calls":[{"function":tool}]}
+                            else:
+                                message = {"role": "assistant", "content": "Verified answer"}
+                        elif self.server.scenario == "direct":
                             message = {"role": "assistant", "content": "Verified answer"}
                         elif self.server.rounds == 1 or self.server.scenario in ("limit", "duplicate_id") or (self.server.scenario == "multi" and self.server.rounds == 2):
                             call = {"function": tool}
@@ -272,13 +290,20 @@ def main():
                         ("truncated", False, 0), ("direct", True, 0), ("budget_2048", False, 1),
                         ("budget_4096", True, 1), ("missing_count", False, 0), ("invalid_count", False, 0),
                         ("number_only", True, 1), ("number_with_evidence", True, 1), ("sentence", True, 1),
-                        ("cancel_after_tool", False, 1), ("timeout", False, 0)):
+                        ("cancel_after_tool", False, 1), ("timeout", False, 0),
+                        ("agentic_tool_only", True, 1), ("agentic_search_tool", True, 1), ("agentic_tool_search", True, 1)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
+                        server.evidence_calls = 0
                         server.bad = scenario if scenario in ("wrong_result", "stale") else None
                         proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
                             env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"} |
+                                ({"PMR_TEST_DEFERRED":"1", "PMR_TEST_DEFERRED_PTR":"1",
+                                  "PMR_PROVIDER_NOTE_URL":f"https://localhost:{server.server_port}/evidence",
+                                  "PMR_PROVIDER_CA_FILE":str(p / "ca.crt"),
+                                  "PMR_PROVIDER_CLIENT_CERT":str(p / "client.crt"),
+                                  "PMR_PROVIDER_CLIENT_KEY":str(p / "client.key")} if scenario.startswith("agentic_") else {}) |
                                 ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}) |
                                 ({"PMR_TEST_THINKING": "1"} if scenario in ("thinking", "thinking_truncated") else {}) |
                                 ({"PMR_TEST_BUDGET": scenario.split("_")[1],
@@ -328,7 +353,13 @@ def main():
                         if expected:
                             if calls:
                                 assert '"status":"completed"' in proc.stdout
-                            assert ollama.rounds == calls + 1
+                            extra = int(scenario in ("agentic_search_tool", "agentic_tool_search"))
+                            assert ollama.rounds == calls + 1 + extra
+                            if scenario.startswith("agentic_"):
+                                assert server.evidence_calls == extra
+                                assert proc.stdout.count("knowledge-sources ") == 1
+                                assert '"call":1' in proc.stdout
+                                assert ('"retrievalAttempted":false' in proc.stdout) == (extra == 0)
                             if scenario in ("number_only", "number_with_evidence"):
                                 assert '"content":"3"' in proc.stdout
                             elif scenario == "sentence":

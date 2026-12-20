@@ -882,8 +882,9 @@ test/agent-tools: | create_tree
 
 .PHONY: test/agent-loop
 test/agent-loop: | create_tree
-	$(CC) $(CFLAGS) -DPMR_AGENT_TEST -ffunction-sections -fdata-sections src/agent_tools.c src/agent_round.c src/agent_budget.c src/execution_metrics.c src/ptr_client.c src/log.c tests/agent_loop.c -Wl,--gc-sections -ljson-c -lcurl -lcrypto -lpthread -o $(TMP_ROOT)/agent_loop_test
+	$(CC) $(CFLAGS) -DPMR_AGENT_TEST -ffunction-sections -fdata-sections src/execution.c src/agent_tools.c src/agent_round.c src/agent_budget.c src/execution_metrics.c src/ptr_client.c src/log.c tests/agent_loop.c -Wl,--gc-sections -ljson-c -lcurl -lcrypto -lpthread -o $(TMP_ROOT)/agent_loop_test
 	python3 tests/ptr_mtls_mock.py $(TMP_ROOT)/ptr-smoke $(TMP_ROOT)/agent_loop_test
+	python3 tests/agentic_retrieval.py $(TMP_ROOT)/agent_loop_test
 
 .PHONY: test/execution-metrics
 test/execution-metrics: | create_tree

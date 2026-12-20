@@ -29,7 +29,7 @@ static const definition defs[EM_COUNT] = {
     {"model_eval_duration_seconds","eval_duration_ms",true,false},
     {"model_load_duration_seconds","load_duration_ms",true,false}
 };
-static const char *phases[] = {"turn","initial","post_tool","pika_note","library","pika_core"};
+static const char *phases[] = {"turn","initial","post_tool","pika_note","library","pika_core","post_retrieval"};
 static const char *outcomes[] = {"ok","failed","cancelled","timeout","empty","partial","not_requested"};
 static const double seconds[] = {.01,.05,.1,.25,.5,1,2.5,5,10,30,60,120,240};
 static const double quantities[] = {1,4,16,64,128,256,512,1024,2048,4096,8192,32768,65536};

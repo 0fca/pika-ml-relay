@@ -3,6 +3,7 @@
 #include "agent_tools.h"
 #include "agent_round.h"
 #include "agent_budget.h"
+#include "execution.h"
 #include "execution_metrics.h"
 #include "ptr_client.h"
 
@@ -664,6 +665,9 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     bool ok = false;
     const char *reason = "invalid_prepared_request";
     int round = 0, dispatched = 0;
+    json_object *knowledge = NULL, *knowledge_entry = NULL;
+    bool retrieval_done = false;
+    em_phase model_phase = EM_INITIAL;
     json_object *request = agent_tool_parse(prepared, strlen(prepared)), *response = NULL, *catalog = NULL, *selected = NULL;
     json_object *options = field(request, "options"), *messages = field(request, "messages");
     int ctx = integer(field(options, "num_ctx"), 2048, 32768);
@@ -678,12 +682,17 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     pthread_t watcher;
     if (!request || ctx < 0 || remaining < 0 || now < 0 || remaining_ms <= 0 ||
         !json_object_is_type(messages, json_type_array)) goto cleanup;
+    knowledge = json_object_get(field(request, "_knowledgeRequest"));
+    json_object_object_del(request, "_knowledgeRequest");
     reason = "ptr_config";
-    ptr_status config_status = ptr_config_init(&config);
-    if (config_status != PTR_OK) {
-        log_warn("M3 PTR configuration rejected: status=%s", ptr_status_name(config_status));
-        goto cleanup;
-    }
+    bool has_ptr = field(request, "_ptrScope") != NULL;
+    if (has_ptr) {
+        ptr_status config_status = ptr_config_init(&config);
+        if (config_status != PTR_OK) {
+            log_warn("M3 PTR configuration rejected: status=%s", ptr_status_name(config_status));
+            goto cleanup;
+        }
+    } else if (!knowledge) goto cleanup;
     reason = "correlation_id";
     if (!uuid(correlation)) goto cleanup;
     em_correlation(correlation);
@@ -693,12 +702,19 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     ptr_status status;
     json_object *scope = field(request, "_ptrScope");
     reason = "scope_validation";
-    if (!agent_tool_scope_valid(scope)) goto stop;
-    reason = "ptr_discovery";
-    catalog = discover(&config, deadline, &turn.cancelled);
-    if (!catalog) goto stop;
-    reason = "capability_pin_mismatch";
-    if (!(selected = select_caps(scope, catalog))) goto stop;
+    if (has_ptr) {
+        if (!agent_tool_scope_valid(scope)) goto stop;
+        reason = "ptr_discovery";
+        catalog = discover(&config, deadline, &turn.cancelled);
+        if (!catalog) goto stop;
+        reason = "capability_pin_mismatch";
+        if (!(selected = select_caps(scope, catalog))) goto stop;
+    } else selected = json_object_new_array();
+    if (knowledge) {
+        knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents for the current contextual question. Call only for fresh source facts. No arguments.\",\"inputSchema\":{}}");
+        if (!knowledge_entry) goto stop;
+        json_object_array_add(selected, json_object_get(knowledge_entry));
+    }
     json_object_object_del(request, "_ptrScope");
     json_object_object_add(request, "stream", json_object_new_boolean(true));
     json_object_object_add(request, "tools", schemas(selected));
@@ -731,7 +747,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         bool completed = charged && equals(field(response, "done_reason"), "stop");
         em_outcome outcome = completed ? EM_OK : exchange;
         if (outcome == EM_TIMEOUT || outcome == EM_CANCELLED) em_terminal_hint(outcome);
-        em_round(calls ? EM_POST_TOOL : EM_INITIAL, outcome, round_start, total, before,
+        em_round(model_phase, outcome, round_start, total, before,
             plan.reserve, round_limit, plan.context_limited, charged ? remaining : -1, response);
         if (!response) break;
         reason = "model_error";
@@ -742,7 +758,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         json_object *done_reason = field(response, "done_reason");
         if (!equals(done_reason, "stop")) {
             if (failure_code && equals(done_reason, "length"))
-                *failure_code = dispatched ? "PMR_TOOL_FOLLOWUP_OUTPUT_LIMIT" : "PMR_TOOL_INITIAL_OUTPUT_LIMIT";
+                *failure_code = calls ? "PMR_TOOL_FOLLOWUP_OUTPUT_LIMIT" : "PMR_TOOL_INITIAL_OUTPUT_LIMIT";
             reason = equals(done_reason, "length") ? "model_output_limit" :
                 equals(done_reason, "tool_calls") ? "model_tool_calls_done_reason" :
                 !done_reason ? "model_missing_done_reason" : "model_other_done_reason";
@@ -770,6 +786,13 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             json_object_object_add(frame, "done_reason", json_object_new_string("stop"));
             json_object_object_add(frame, "eval_count", json_object_new_int(evaluated));
             reason = "answer_event";
+            if (knowledge && !retrieval_done) {
+                json_object *metadata = json_tokener_parse("{\"sources\":[],\"retrievalComplete\":false,\"retrievalAttempted\":false}");
+                bool sent = emit(&turn, "knowledge-sources", metadata);
+                json_object_put(metadata);
+                if (!sent) { json_object_put(frame); break; }
+                em_observe(EM_EVIDENCE, EM_TURN, EM_NOT_REQUESTED, 0);
+            }
             ok = emit(&turn, "usermessage-chk", frame);
             json_object_put(frame);
             if (ok) em_observe(EM_ANSWER, EM_TURN, EM_OK, strlen(answer));
@@ -798,6 +821,29 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             }
         }
         append_call(messages, alias, args, model_id);
+        if (entry == knowledge_entry) {
+            reason = "knowledge_retrieval";
+            if (retrieval_done || round_budget(request, ctx, FOLLOWUP_RESERVE) < FOLLOWUP_RESERVE) break;
+            long left = (long)(deadline - ptr_mono_ms());
+            json_object *evidence = execution_deferred_retrieve(knowledge, sse, left);
+            if (!evidence) {
+                if (failure_code) *failure_code = "PMR_KNOWLEDGE_RETRIEVAL_FAILED";
+                break;
+            }
+            retrieval_done = true;
+            model_phase = EM_POST_RETRIEVAL;
+            append_result(messages, alias, evidence, model_id);
+            json_object_put(evidence);
+            /* The internal capability is last; remove it after its single use.
+               Existing PTR aliases/pins are unchanged. */
+            json_object_array_del_idx(selected, json_object_array_length(selected)-1, 1);
+            json_object_object_add(request, "tools", schemas(selected));
+            json_object_put(response);
+            response = NULL;
+            reason = "knowledge_result_context_budget";
+            if (round_budget(request, ctx, FOLLOWUP_RESERVE) < FOLLOWUP_RESERVE) break;
+            continue;
+        }
         /* Reserve the maximum escaped result and enough room for final inference.
            Subsequent rounds recalculate their actual available context. */
         reason = "tool_result_context_budget";
@@ -805,7 +851,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         if (round_budget(request, ctx, result_reserve) < result_reserve) break;
         char id[PTR_ID_SIZE];
         reason = "tool_running_event";
-        if (!uuid(id) || !tool_event(&turn, entry, calls + 1, "running", NULL)) break;
+        if (!uuid(id) || !tool_event(&turn, entry, dispatched + 1, "running", NULL)) break;
         dispatched++;
         log_info("M3 tool dispatch: correlation=%s call=%d", correlation, dispatched);
         reason = "ptr_invocation";
@@ -822,13 +868,14 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                 int64_t cancel_now = ptr_mono_ms();
                 if (cancel_now >= 0) (void)ptr_cancel(&config, id, cancel_now + 1000, NULL);
             }
-            (void)tool_event(&turn, entry, calls + 1, "failed", NULL);
+            (void)tool_event(&turn, entry, dispatched, "failed", NULL);
             log_warn("M3 tool invocation failed: %s", ptr_status_name(status));
             break;
         }
         em_dispatch_success();
+        model_phase = EM_POST_TOOL;
         append_result(messages, alias, result, model_id);
-        bool sent = tool_event(&turn, entry, calls + 1, "completed", result);
+        bool sent = tool_event(&turn, entry, dispatched, "completed", result);
         json_object_put(result);
         json_object_put(response);
         response = NULL;
@@ -851,5 +898,7 @@ cleanup:
     json_object_put(request);
     json_object_put(selected);
     json_object_put(catalog);
+    json_object_put(knowledge_entry);
+    json_object_put(knowledge);
     return ok;
 }
