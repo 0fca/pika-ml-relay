@@ -2,6 +2,8 @@
 #include "main.h"
 #include "agent_tools.h"
 #include "agent_round.h"
+#include "agent_budget.h"
+#include "execution_metrics.h"
 #include "ptr_client.h"
 
 #include <ctype.h>
@@ -10,8 +12,7 @@
 #include <pthread.h>
 #include <stdint.h>
 
-#define CONTEXT_RESERVE 512U
-#define FOLLOWUP_RESERVE 128
+#define FOLLOWUP_RESERVE AGENT_FINAL_MIN
 #define RESULT_CONTEXT_RESERVE 4608
 #define RESULT_ENVELOPE_RESERVE 512
 #define MODEL_CALL_ID_LIMIT 128U
@@ -431,6 +432,7 @@ static bool emit_thinking(void *context, const char *text)
     json_object_object_add(frame, "done", json_object_new_boolean(false));
     bool ok = emit(turn, "usermessage-chk", frame);
     json_object_put(frame);
+    if (ok) em_thinking();
     return ok;
 }
 
@@ -453,10 +455,12 @@ static int progress(void *arg, curl_off_t a, curl_off_t b, curl_off_t c, curl_of
     return atomic_load(&turn->cancelled);
 }
 
-static json_object *infer(json_object *request, turn_state *turn, int64_t deadline)
+static json_object *infer(json_object *request, turn_state *turn, int64_t deadline, em_outcome *outcome)
 {
     int64_t now = ptr_mono_ms();
-    if (now < 0 || deadline <= now || atomic_load(&turn->cancelled)) return NULL;
+    *outcome = EM_FAILED;
+    if (atomic_load(&turn->cancelled)) { *outcome = EM_CANCELLED; return NULL; }
+    if (now < 0 || deadline <= now) { *outcome = EM_TIMEOUT; return NULL; }
     CURL *curl = curl_easy_init();
     bool thinking = json_object_get_boolean(field(request, "think"));
     round_transfer buffer = {.curl = curl, .round = agent_round_new(thinking, emit_thinking, turn)};
@@ -491,6 +495,8 @@ static json_object *infer(json_object *request, turn_state *turn, int64_t deadli
     CURLcode info = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (transfer == CURLE_OK && info == CURLE_OK && status == 200 && !atomic_load(&turn->cancelled))
         result = agent_round_finish(buffer.round);
+    if (atomic_load(&turn->cancelled)) *outcome = EM_CANCELLED;
+    else if (transfer == CURLE_OPERATION_TIMEDOUT) *outcome = EM_TIMEOUT;
     if (!result)
         log_warn("M3 model response rejected: curl=%d http=%ld bytes=%zu cancelled=%d",
             (int)transfer, status, buffer.received, atomic_load(&turn->cancelled));
@@ -571,8 +577,8 @@ static ptr_status invoke(const ptr_config *config, json_object *entry, json_obje
 static int round_budget(json_object *request, int ctx, int remaining)
 {
     const char *encoded = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
-    if (!encoded || strlen(encoded) >= (size_t)(ctx - CONTEXT_RESERVE)) return 0;
-    int available = ctx - (int)CONTEXT_RESERVE - (int)strlen(encoded);
+    if (!encoded) return 0;
+    int available = agent_budget_context(ctx, strlen(encoded));
     return available < remaining ? available : remaining;
 }
 
@@ -652,8 +658,9 @@ static const char *answer_without_think_prefix(const char *content)
     return p;
 }
 
-bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
+bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, const char **failure_code)
 {
+    if (failure_code) *failure_code = NULL;
     bool ok = false;
     const char *reason = "invalid_prepared_request";
     int round = 0, dispatched = 0;
@@ -661,6 +668,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
     json_object *options = field(request, "options"), *messages = field(request, "messages");
     int ctx = integer(field(options, "num_ctx"), 2048, 32768);
     int remaining = integer(field(options, "num_predict"), 128, 8192), evaluated = 0;
+    int total = remaining;
     int64_t now = ptr_mono_ms(), deadline = now + remaining_ms;
     ptr_config config;
     char correlation[PTR_ID_SIZE] = {0};
@@ -678,6 +686,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
     }
     reason = "correlation_id";
     if (!uuid(correlation)) goto cleanup;
+    em_correlation(correlation);
     reason = "disconnect_watcher";
     if (pthread_create(&watcher, NULL, watch_disconnect, &turn) != 0) goto cleanup;
 
@@ -695,25 +704,35 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
     json_object_object_add(request, "tools", schemas(selected));
 
     for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS; calls++) {
-        round = calls + 1;
         reason = "output_budget_exhausted";
         if (remaining < 1) break;
         reason = "cancelled";
         if (atomic_load(&turn.cancelled)) break;
         reason = "deadline";
         if (ptr_mono_ms() >= deadline) break;
-        /* Leave room for a final answer if this round proposes a tool. */
-        int available = calls < AGENT_TOOL_MAX_CALLS && remaining > FOLLOWUP_RESERVE ?
-            remaining - FOLLOWUP_RESERVE : remaining;
-        json_object_object_add(options, "num_predict", json_object_new_int(available));
+        /* Keep the initial allocation distinct; follow-ups may finish with
+           all remaining credit, but cannot dispatch without a viable continuation. */
+        json_object_object_add(options, "num_predict", json_object_new_int(remaining));
         /* No fourth capability is advertised. A fourth proposal is still rejected. */
         if (calls == AGENT_TOOL_MAX_CALLS) json_object_object_del(request, "tools");
         reason = calls == 0 ? "initial_context_budget" : "followup_context_budget";
-        int round_limit = round_budget(request, ctx, available);
+        agent_budget plan = agent_budget_plan(ctx, strlen(json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN)), remaining, calls == 0);
+        int round_limit = plan.limit;
         if (round_limit < 1) break;
+        round = calls + 1;
         json_object_object_add(options, "num_predict", json_object_new_int(round_limit));
         reason = "model_exchange";
-        response = infer(request, &turn, deadline);
+        int before = remaining;
+        int64_t round_start = em_now();
+        em_outcome exchange;
+        response = infer(request, &turn, deadline, &exchange);
+        int used = integer(field(response, "eval_count"), 1, round_limit);
+        bool charged = agent_budget_charge(&remaining, round_limit, used);
+        bool completed = charged && equals(field(response, "done_reason"), "stop");
+        em_outcome outcome = completed ? EM_OK : exchange;
+        if (outcome == EM_TIMEOUT || outcome == EM_CANCELLED) em_terminal_hint(outcome);
+        em_round(calls ? EM_POST_TOOL : EM_INITIAL, outcome, round_start, total, before,
+            plan.reserve, round_limit, plan.context_limited, charged ? remaining : -1, response);
         if (!response) break;
         reason = "model_error";
         if (has(response, "error")) break;
@@ -722,15 +741,15 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             !json_object_get_boolean(field(response, "done"))) break;
         json_object *done_reason = field(response, "done_reason");
         if (!equals(done_reason, "stop")) {
+            if (failure_code && equals(done_reason, "length"))
+                *failure_code = dispatched ? "PMR_TOOL_FOLLOWUP_OUTPUT_LIMIT" : "PMR_TOOL_INITIAL_OUTPUT_LIMIT";
             reason = equals(done_reason, "length") ? "model_output_limit" :
                 equals(done_reason, "tool_calls") ? "model_tool_calls_done_reason" :
                 !done_reason ? "model_missing_done_reason" : "model_other_done_reason";
             break;
         }
         reason = "model_eval_count";
-        int used = integer(field(response, "eval_count"), 1, round_limit);
-        if (used < 0) break;
-        remaining -= used;
+        if (!charged) break;
         evaluated += used;
         json_object *entry = NULL, *args = NULL;
         char alias[24];
@@ -753,6 +772,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             reason = "answer_event";
             ok = emit(&turn, "usermessage-chk", frame);
             json_object_put(frame);
+            if (ok) em_observe(EM_ANSWER, EM_TURN, EM_OK, strlen(answer));
             break;
         }
         reason = "tool_call_limit";
@@ -763,6 +783,20 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         const char *model_id = string(field(call, "id"));
         reason = "proposal_duplicate_id";
         if (model_id_used(messages, model_id)) break;
+        if (calls == 0) {
+            /* Modify only the server-owned system message, not native call/result roles. */
+            json_object *system = json_object_array_get_idx(messages, 0);
+            const char *prior = string(field(system, "content"));
+            const char *guidance = "\nAfter a validated tool result, answer directly when sufficient. Do not repeat computation or deliberate about presentation. Honor requested format and profile; use relevant authorized evidence only. Propose another approved capability only if genuinely necessary.";
+            if (equals(field(system, "role"), "system") && prior) {
+                size_t size = strlen(prior) + strlen(guidance) + 1;
+                char *joined = malloc(size);
+                if (!joined) break;
+                snprintf(joined, size, "%s%s", prior, guidance);
+                json_object_object_add(system, "content", json_object_new_string(joined));
+                free(joined);
+            }
+        }
         append_call(messages, alias, args, model_id);
         /* Reserve the maximum escaped result and enough room for final inference.
            Subsequent rounds recalculate their actual available context. */
@@ -776,8 +810,13 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
         log_info("M3 tool dispatch: correlation=%s call=%d", correlation, dispatched);
         reason = "ptr_invocation";
         json_object *result = NULL;
+        int64_t ptr_start = em_now();
         status = invoke(&config, entry, args, id, correlation, deadline, &turn.cancelled, &result);
+        em_elapsed(EM_PTR, EM_POST_TOOL, status == PTR_OK ? EM_OK : status == PTR_CANCELLED ? EM_CANCELLED :
+            status == PTR_TIMEOUT ? EM_TIMEOUT : EM_FAILED, ptr_start);
         if (status != PTR_OK) {
+            if (status == PTR_TIMEOUT) em_terminal_hint(EM_TIMEOUT);
+            else if (status == PTR_CANCELLED) em_terminal_hint(EM_CANCELLED);
             /* No retry. Independent bounded cancellation after ambiguous transport failure. */
             if (status == PTR_TIMEOUT || status == PTR_CANCELLED || status == PTR_TRANSPORT) {
                 int64_t cancel_now = ptr_mono_ms();
@@ -787,6 +826,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms)
             log_warn("M3 tool invocation failed: %s", ptr_status_name(status));
             break;
         }
+        em_dispatch_success();
         append_result(messages, alias, result, model_id);
         bool sent = tool_event(&turn, entry, calls + 1, "completed", result);
         json_object_put(result);
@@ -800,6 +840,8 @@ stop:
     pthread_join(watcher, NULL);
 cleanup:
     if (!ok) {
+        if (atomic_load(&turn.cancelled)) em_terminal_hint(EM_CANCELLED);
+        else if (ptr_mono_ms() >= deadline) em_terminal_hint(EM_TIMEOUT);
         const char *serialized = request ? json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN) : NULL;
         log_warn("M3 tool turn failed: stage=%s correlation=%s round=%d dispatched=%d context=%d remaining_output=%d request_bytes=%zu",
             reason, correlation[0] ? correlation : "-", round, dispatched, ctx, remaining,

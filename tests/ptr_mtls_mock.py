@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 SMOKE = str(Path(sys.argv[1]).resolve())
 
@@ -163,6 +164,9 @@ def main():
                         assert q["stream"] is True
                         assert q["think"] == (self.server.scenario in ("thinking", "thinking_truncated"))
                         self.server.rounds += 1
+                        if self.server.scenario == "timeout":
+                            time.sleep(1.5)
+                            return
                         if self.server.scenario == "unsupported":
                             result = json.dumps({"error": "private-model-error-sentinel"}).encode()
                             self.send_response(400)
@@ -180,7 +184,9 @@ def main():
                             tool["name"] = "ptr_tool_2"
                         if self.server.scenario == "multi" and self.server.rounds == 2:
                             tool["name"] = "ptr_tool_2"
-                        if self.server.rounds == 1 or self.server.scenario in ("limit", "duplicate_id") or (self.server.scenario == "multi" and self.server.rounds == 2):
+                        if self.server.scenario == "direct":
+                            message = {"role": "assistant", "content": "Verified answer"}
+                        elif self.server.rounds == 1 or self.server.scenario in ("limit", "duplicate_id") or (self.server.scenario == "multi" and self.server.rounds == 2):
                             call = {"function": tool}
                             if self.server.scenario in ("id", "invalid_id", "duplicate_id", "thinking"):
                                 call["id"] = "bad/id" if self.server.scenario == "invalid_id" else "call_6mclrwsu"
@@ -193,20 +199,31 @@ def main():
                         else:
                             reply = q["messages"][-1]
                             assert reply["role"] == "tool"
+                            assert q["messages"][0]["role"] == "system"
+                            assert "answer directly when sufficient" in q["messages"][0]["content"]
                             if self.server.scenario == "multi":
                                 assert reply["tool_name"] == "ptr_tool_2"
                                 assert json.loads(reply["content"]) == {"reversed": "\n😀Ł"}
-                                assert q["options"]["num_predict"] == 876
+                                assert q["options"]["num_predict"] == 1004
                             else:
                                 assert reply["tool_name"] == "ptr_tool_1"
                                 assert json.loads(reply["content"]) == dict(utf8Bytes=7, codePoints=3, lineCount=2)
-                                assert q["options"]["num_predict"] == 886
+                                if self.server.scenario == "budget_2048":
+                                    assert q["options"]["num_predict"] == 1152
+                                elif self.server.scenario == "budget_4096":
+                                    assert q["options"]["num_predict"] == 3200
+                                else:
+                                    assert q["options"]["num_predict"] == 1014
                             if self.server.scenario in ("id", "thinking"):
                                 assert reply["tool_call_id"] == "call_6mclrwsu"
                                 assert q["messages"][-2]["tool_calls"][0]["id"] == reply["tool_call_id"]
                             else:
                                 assert "tool_call_id" not in reply
                             content = "Verified answer"
+                            if self.server.scenario in ("number_only", "number_with_evidence"):
+                                content = str(json.loads(reply["content"])["codePoints"])
+                            elif self.server.scenario == "sentence":
+                                content = "The text contains 3 code points."
                             if self.server.scenario == "think_prefix":
                                 content = "<think>private-reasoning-sentinel</think>\n\n" + content
                             elif self.server.scenario == "think_close":
@@ -220,8 +237,19 @@ def main():
                             records.append(dict(message={"role": "assistant", "thinking": "chunk"}, done=False))
                         records.append(dict(message=message, done=False))
                         if self.server.scenario not in ("truncated", "thinking_truncated"):
-                            records.append(dict(message={"role": "assistant", "content": ""}, done=True,
-                                done_reason="length" if self.server.scenario == "length" else "stop", eval_count=10))
+                            budget_case = self.server.scenario in ("budget_2048", "budget_4096")
+                            length = self.server.scenario in ("length", "initial_limit_3072") or (
+                                self.server.scenario == "budget_2048" and self.server.rounds == 2)
+                            eval_count = 896 if budget_case and self.server.rounds == 1 else (
+                                q["options"]["num_predict"] if length and (budget_case or self.server.scenario == "initial_limit_3072") else 1300 if budget_case else 10)
+                            terminal = dict(message={"role": "assistant", "content": ""}, done=True,
+                                done_reason="length" if length else "stop", eval_count=eval_count,
+                                eval_duration=1000000)
+                            if self.server.scenario == "missing_count":
+                                del terminal["eval_count"]
+                            if self.server.scenario == "invalid_count":
+                                terminal["eval_count"] = q["options"]["num_predict"] + 1
+                            records.append(terminal)
                         result = "".join(json.dumps(record) + "\n" for record in records).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/x-ndjson")
@@ -237,11 +265,14 @@ def main():
                 try:
                     for scenario, expected, calls in (("normal", True, 1), ("multi", True, 2), ("stale", False, 0),
                         ("unknown", False, 0), ("extra", False, 0), ("limit", False, 3),
-                        ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("small_context", False, 0),
+                        ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("initial_limit_3072", False, 0), ("small_context", False, 0),
                         ("think_prefix", True, 1), ("think_close", True, 1), ("think_unclosed", False, 1),
                         ("id", True, 1), ("invalid_id", False, 0), ("duplicate_id", False, 1),
                         ("thinking", True, 1), ("thinking_truncated", False, 0), ("unexpected_thinking", False, 0),
-                        ("truncated", False, 0)):
+                        ("truncated", False, 0), ("direct", True, 0), ("budget_2048", False, 1),
+                        ("budget_4096", True, 1), ("missing_count", False, 0), ("invalid_count", False, 0),
+                        ("number_only", True, 1), ("number_with_evidence", True, 1), ("sentence", True, 1),
+                        ("cancel_after_tool", False, 1), ("timeout", False, 0)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
@@ -249,11 +280,42 @@ def main():
                         proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
                             env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"} |
                                 ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}) |
-                                ({"PMR_TEST_THINKING": "1"} if scenario in ("thinking", "thinking_truncated") else {}),
+                                ({"PMR_TEST_THINKING": "1"} if scenario in ("thinking", "thinking_truncated") else {}) |
+                                ({"PMR_TEST_BUDGET": scenario.split("_")[1],
+                                  "PMR_EXECUTION_METRICS_LOG_ENABLED": "true", "PMR_PROMETHEUS_METRICS_ENABLED": "true"}
+                                 if scenario.startswith("budget_") else {}) |
+                                ({"PMR_TEST_BUDGET":"3072", "PMR_EXECUTION_METRICS_LOG_ENABLED":"true",
+                                  "PMR_PROMETHEUS_METRICS_ENABLED":"true"} if scenario == "initial_limit_3072" else {}) |
+                                ({"PMR_TEST_QUESTION": "Count code points; return only the number."}
+                                 if scenario == "number_only" else
+                                 {"PMR_TEST_QUESTION": json.dumps({"question":"Count code points; return only the number.",
+                                    "evidence":[{"source":"S1","text":"Unrelated document"}]})}
+                                 if scenario == "number_with_evidence" else
+                                 {"PMR_TEST_QUESTION":"Count code points in a full sentence."} if scenario == "sentence" else {}) |
+                                ({"PMR_TEST_CANCEL":"1", "PMR_PROMETHEUS_METRICS_ENABLED":"true"} if scenario == "cancel_after_tool" else
+                                 {"PMR_TEST_TIMEOUT":"1", "PMR_PROMETHEUS_METRICS_ENABLED":"true"} if scenario == "timeout" else {}),
                             capture_output=True, text=True, timeout=15)
                         assert (proc.returncode == 0) == expected, (scenario, proc.stdout, proc.stderr)
                         assert server.executions == calls, (scenario, server.executions)
                         assert ('"done":true' in proc.stdout) == expected, (scenario, proc.stdout)
+                        if scenario == "cancel_after_tool":
+                            assert ollama.rounds == 1
+                            assert 'pmr_execution_duration_seconds_count{phase="turn",outcome="cancelled"} 1' in proc.stdout
+                        if scenario == "timeout":
+                            assert 'pmr_execution_duration_seconds_count{phase="turn",outcome="timeout"} 1' in proc.stdout
+                        if scenario.startswith("budget_"):
+                            assert 'pmr_execution_model_generated_tokens_total{phase="initial",outcome="ok"} 896' in proc.stdout
+                            assert "remaining_before=" in proc.stderr
+                            if scenario == "budget_2048":
+                                assert 'pmr_execution_model_output_limit_total{phase="post_tool",outcome="failed"} 1' in proc.stdout
+                        if scenario in ("length", "initial_limit_3072"):
+                            assert "failure_code=PMR_TOOL_INITIAL_OUTPUT_LIMIT" in proc.stderr
+                            assert ollama.rounds == 1
+                        if scenario == "initial_limit_3072":
+                            assert 'pmr_execution_model_generated_tokens_total{phase="initial",outcome="failed"} 2304' in proc.stdout
+                            assert "remaining_after=768" in proc.stderr
+                        if scenario == "budget_2048":
+                            assert "failure_code=PMR_TOOL_FOLLOWUP_OUTPUT_LIMIT" in proc.stderr
                         if scenario in ("thinking", "thinking_truncated"):
                             assert '"thinking":"Typed thinking "' in proc.stdout
                             assert '"thinking":"chunk"' in proc.stdout
@@ -264,8 +326,15 @@ def main():
                             assert '"thinking"' not in proc.stdout
                         assert "private-reasoning-sentinel" not in proc.stdout + proc.stderr
                         if expected:
-                            assert '"status":"completed"' in proc.stdout
-                            assert "Verified answer" in proc.stdout
+                            if calls:
+                                assert '"status":"completed"' in proc.stdout
+                            assert ollama.rounds == calls + 1
+                            if scenario in ("number_only", "number_with_evidence"):
+                                assert '"content":"3"' in proc.stdout
+                            elif scenario == "sentence":
+                                assert '"content":"The text contains 3 code points."' in proc.stdout
+                            else:
+                                assert "Verified answer" in proc.stdout
                             assert "</think>" not in proc.stdout
                         else:
                             stages = {
@@ -276,6 +345,7 @@ def main():
                                 "wrong_result": "ptr_invocation",
                                 "unsupported": "model_exchange",
                                 "length": "model_output_limit",
+                                "initial_limit_3072": "model_output_limit",
                                 "small_context": "tool_result_context_budget",
                                 "think_unclosed": "model_invalid_answer_prefix",
                                 "invalid_id": "proposal_call_shape",
@@ -283,6 +353,11 @@ def main():
                                 "thinking_truncated": "model_exchange",
                                 "unexpected_thinking": "model_exchange",
                                 "truncated": "model_exchange",
+                                "budget_2048": "model_output_limit",
+                                "missing_count": "model_eval_count",
+                                "invalid_count": "model_eval_count",
+                                "cancel_after_tool": "tool_completed_event",
+                                "timeout": "model_exchange",
                             }
                             assert f"stage={stages[scenario]} " in proc.stderr, (scenario, proc.stderr)
                             assert "private-model-error-sentinel" not in proc.stderr

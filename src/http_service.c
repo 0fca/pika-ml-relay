@@ -1,3 +1,4 @@
+#include "execution_metrics_http.h"
 #include "main.h"
 #include "execution.h"
 #include "agent_tools.h"
@@ -207,6 +208,7 @@ static void on_ptr_publish(http_s *h)
 }
 
 static void on_http_request(http_s *h) {
+  if (compare_string(h->path, "/metrics") == 0) { http_send_error(h, 404); return; }
   if (compare_string(h->path, "/chat/tools/publish") == 0) { on_ptr_publish(h); return; }
   if (compare_string(h->path, "/chat/tools") == 0) {
     if (!execution_authenticate(h)) { http_send_error(h, 403); return; }
@@ -340,4 +342,6 @@ void initialize_http_service(void) {
     log_fatal("ERROR: facil couldn't initialize HTTP service (already running?)");
     exit(1);
   }
+  if (!em_http_start(fio_cli_get("-p")))
+    log_warn("Cannot start dedicated metrics listener; execution remains available");
 }

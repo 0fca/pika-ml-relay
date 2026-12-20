@@ -51,6 +51,19 @@ static void test_conversation_contract(void)
     check(!execution_validate(body, strlen(body)), "empty context rejected");
     snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[{\"role\":\"assistant\",\"content\":\"old facts\"}]}}", base);
     check(!execution_validate(body, strlen(body)), "assistant context rejected");
+    /* Replace the empty history array without changing provider/grant fields. */
+    const char *empty = strstr(base, "\"history\":[]");
+    const char *tail = empty + strlen("\"history\":[]");
+    const char *pair = "\"history\":[{\"role\":\"user\",\"content\":\"old question\"},{\"role\":\"assistant\",\"content\":\"old answer\"}]";
+    snprintf(body, sizeof(body), "%.*s%s%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[\"old question\"]}}",
+        (int)(empty - base), base, pair, tail);
+    check(!execution_validate(body, strlen(body)), "grounded history requires explicit Workspace contract");
+    snprintf(body, sizeof(body), "%.*s%s%s,\"workspaceHistory\":true,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[\"old question\"]}}",
+        (int)(empty - base), base, pair, tail);
+    check(execution_validate(body, strlen(body)), "Workspace history and retrieval context coexist");
+    snprintf(body, sizeof(body), "%.*s%s%s,\"workspaceHistory\":\"true\"}",
+        (int)(empty - base), base, pair, tail);
+    check(!execution_validate(body, strlen(body)), "Workspace history marker must be boolean");
     char too_long[502]; memset(too_long, 'x', 501); too_long[501] = 0;
     snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"%s\",\"priorQuestions\":[\"question\"]}}", base, too_long);
     check(!execution_validate(body, strlen(body)), "Note query over byte cap rejected");
@@ -58,9 +71,56 @@ static void test_conversation_contract(void)
     snprintf(body, sizeof(body), "%s,\"conversationContext\":{\"retrievalQuestion\":\"query\",\"priorQuestions\":[\"%s\"]}}", base, large_context);
     check(!execution_validate(body, strlen(body)), "context over byte cap rejected");
 }
+/* Minimal SSE sink for an execution-preparation integration test. */
+#undef http_sse_write
+int http_sse_write(http_sse_s *sse, struct http_sse_write_args args)
+{
+    (void)sse; (void)args; return 0;
+}
+intptr_t http_sse2uuid(http_sse_s *sse) { (void)sse; return 1; }
+
+static void test_workspace_preparation(const char *url)
+{
+    check(setenv("PMR_PROVIDER_NOTE_URL", url, 1) == 0, "mock provider");
+    const char *body =
+        "{\"version\":1,\"model\":\"mock\",\"systemPrompt\":\"\","
+        "\"question\":\"Now count occurrences of 3 in the login. Return only the number.\","
+        "\"history\":[{\"role\":\"user\",\"content\":\"What is the login?\"},"
+        "{\"role\":\"assistant\",\"content\":\"The login is test333 [S1].\"}],"
+        "\"workspaceHistory\":true,\"responseProfile\":\"balanced\",\"think\":true,"
+        "\"conversationContext\":{\"retrievalQuestion\":\"Count occurrences of 3 in the login\",\"priorQuestions\":[\"What is the login?\"]},"
+        "\"knowledgeSources\":[{\"provider\":\"pika-note\",\"scope\":{\"bucketId\":\"00000000-0000-0000-0000-000000000001\"},\"accessToken\":\"ng1.opaque\"}],"
+        "\"toolScope\":{\"mode\":\"readOnly\",\"capabilities\":[{\"toolId\":\"fixture.text_stats\",\"toolVersion\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]},"
+        "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":4096,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60}}";
+    json_object *req = json_tokener_parse(body);
+    char prompt[1001]; memset(prompt, 'x', sizeof(prompt)-1); prompt[sizeof(prompt)-1] = 0;
+    json_object_object_add(req, "systemPrompt", json_object_new_string(prompt));
+    const char *encoded = json_object_to_json_string_ext(req, JSON_C_TO_STRING_PLAIN);
+    long remaining = 0; bool structured = false, tool_mode = false; size_t sources = 0;
+    json_object *first = json_tokener_parse(encoded);
+    json_object_object_add(first, "history", json_object_new_array());
+    json_object_object_del(first, "conversationContext");
+    json_object_object_add(first, "question", json_object_new_string("What is the login?"));
+    const char *first_body = json_object_to_json_string_ext(first, JSON_C_TO_STRING_PLAIN);
+    char *initial = execution_prepare(first_body, strlen(first_body), NULL, &remaining, &structured, &sources, &tool_mode);
+    check(initial && tool_mode && sources == 1, "initial grounded Workspace turn prepares");
+    free(initial); json_object_put(first);
+    char *prepared = execution_prepare(encoded, strlen(encoded), NULL, &remaining, &structured, &sources, &tool_mode);
+    check(prepared && tool_mode && !structured && remaining > 0, "grounded Workspace follow-up prepares with 8192/4096 budget");
+    json_object *out = json_tokener_parse(prepared);
+    json_object *messages = json_object_object_get(out, "messages");
+    check(json_object_array_length(messages) == 4, "complete authorized pair replayed");
+    check(strstr(json_object_get_string(json_object_object_get(json_object_array_get_idx(messages, 2), "content")), "test333") != NULL, "previous assistant content preserved");
+    check(strstr(prepared, "priorUserQuestions") == NULL, "no duplicated prior questions");
+    check(json_object_get_int(json_object_object_get(json_object_object_get(out, "options"), "num_predict")) == 4096, "total output credit retained");
+    check(sources == 0, "empty successful retrieval does not preclude tool turn");
+    json_object_put(out); json_object_put(req); free(prepared);
+}
 int main(void)
 {
     test_conversation_contract();
+    const char *url = getenv("PMR_TEST_PROVIDER_URL");
+    if (url) test_workspace_preparation(url);
     char *out = run("{\"status\":\"found\",\"answer\":\"Yes.\",\"sourceIds\":[\"S1\"]}", "stop", 2);
     check(out != NULL, "valid found");
     json_object *root = json_tokener_parse(out), *msg = NULL, *content = NULL, *eval = NULL;

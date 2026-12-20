@@ -47,6 +47,12 @@ services:
       - "-v"
     environment:
       PORT: "3000"
+      # Independent opt-in diagnostics. Dedicated listener is loopback-only by
+      # default. Never publish or proxy the metrics port on public ingress.
+      PMR_EXECUTION_METRICS_LOG_ENABLED: "${PMR_EXECUTION_METRICS_LOG_ENABLED:-false}"
+      PMR_PROMETHEUS_METRICS_ENABLED: "${PMR_PROMETHEUS_METRICS_ENABLED:-false}"
+      PMR_METRICS_BIND: "${PMR_METRICS_BIND:-127.0.0.1}"
+      PMR_METRICS_PORT: "${PMR_METRICS_PORT:-9464}"
       PMR_PROVIDER_NOTE_URL: "${PMR_PROVIDER_NOTE_URL:-}"
       PMR_PROVIDER_LIBRARY_URL: "${PMR_PROVIDER_LIBRARY_URL:-}"
       PMR_PROVIDER_CORE_URL: "${PMR_PROVIDER_CORE_URL:-}"
