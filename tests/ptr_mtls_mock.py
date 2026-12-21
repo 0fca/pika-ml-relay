@@ -168,7 +168,8 @@ def main():
                         assert self.path == "/api/chat"
                         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                         assert q["stream"] is True
-                        assert q["think"] == (self.server.scenario in ("thinking", "thinking_truncated"))
+                        assert q["think"] == (self.server.scenario in ("thinking", "thinking_truncated") or
+                            (self.server.scenario == "required_thinking" and server.executions > 0))
                         self.server.rounds += 1
                         if self.server.scenario == "timeout":
                             time.sleep(1.5)
@@ -217,29 +218,56 @@ def main():
                             assert "_requireToolExecution" not in q and "requireToolExecution" not in q
                             assert "ng1.opaque" not in json.dumps(q)
                             assert "manual-answer-sentinel" not in json.dumps(q)
-                            names = [t["function"]["name"] for t in q["tools"]]
-                            assert "knowledge_search" not in names
-                            if n == 1:
-                                assert "required" in q["messages"][0]["content"].lower() or "requires" in q["messages"][0]["content"].lower()
-                                assert ("knowledge_search_then_compute" in names) == (scenario != "required_ptr_only")
-                            if (scenario in ("required_recover", "required_ptr_only") and n == 1) or scenario == "required_refuse":
-                                message = {"role": "assistant", "content": "manual-answer-sentinel"}
-                            elif scenario in ("required_combined", "required_after_search", "required_search_only") and n == 1:
-                                name = "knowledge_search" if scenario == "required_search_only" else "knowledge_search_then_compute"
-                                message = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": {}}}]}
-                            elif scenario == "required_after_search" and n in (2, 3):
-                                assert server.evidence_calls == 1 and server.executions == 0
-                                assert "Required computation" in q["messages"][0]["content"]
-                                message = {"role": "assistant", "content": "manual-answer-sentinel"}
-                            elif server.executions == 0:
-                                if scenario in ("required_recover", "required_ptr_only"):
-                                    assert "previous response did not invoke" in q["messages"][0]["content"]
-                                if scenario == "required_combined":
-                                    assert server.evidence_calls == 1 and "Required computation" in q["messages"][0]["content"]
-                                message = {"role": "assistant", "content": "", "tool_calls": [{"function": tool}]}
+                            assert "tools" not in q
+                            if server.executions == 0:
+                                branches = q["format"]["anyOf"]
+                                names = [b["properties"]["capability"]["enum"][0] for b in branches]
+                                assert q["format"]["type"] == "object" and q["think"] is False
+                                assert all(b["additionalProperties"] is False and
+                                    set(b["required"]) == {"capability", "arguments"} and
+                                    b["properties"]["arguments"]["additionalProperties"] is False for b in branches)
+                                assert "knowledge_search" not in names and "none" in names
+                                assert "Required execution planning policy" in q["messages"][0]["content"]
+                                if n == 1:
+                                    assert ("knowledge_search_then_compute" in names) == (scenario != "required_ptr_only")
+                                if n > 1 and scenario in ("required_combined", "required_after_search"):
+                                    assert server.evidence_calls == 1 and "knowledge_search_then_compute" not in names
+                                plan = {"capability": tool["name"], "arguments": tool["arguments"]}
+                                if (scenario in ("required_recover", "required_ptr_only") and n == 1) or scenario == "required_refuse":
+                                    message = {"role": "assistant", "content": "manual-answer-sentinel"}
+                                elif scenario in ("required_combined", "required_after_search", "required_search_only") and n == 1:
+                                    plan = {"capability": "knowledge_search" if scenario == "required_search_only" else "knowledge_search_then_compute", "arguments": {}}
+                                    message = {"role": "assistant", "content": json.dumps(plan)}
+                                elif scenario == "required_after_search" and n in (2, 3):
+                                    message = {"role": "assistant", "content": "manual-answer-sentinel"}
+                                elif scenario == "required_decline":
+                                    message = {"role": "assistant", "content": '{"capability":"none","arguments":{}}'}
+                                elif scenario == "required_native":
+                                    message = {"role": "assistant", "content": "", "tool_calls": [{"function": tool}]}
+                                elif scenario == "required_duplicate":
+                                    message = {"role": "assistant", "content": '{"capability":"ptr_tool_1","capability":"ptr_tool_1","arguments":{"text":"x"}}'}
+                                elif scenario == "required_badargs" and n == 1:
+                                    message = {"role": "assistant", "content": json.dumps({"capability":tool["name"],"arguments":{"text":"x","extra":"private-argument-sentinel"}})}
+                                else:
+                                    if scenario in ("required_recover", "required_ptr_only", "required_badargs"):
+                                        assert "Previous plan was rejected" in q["messages"][0]["content"]
+                                        assert "private-argument-sentinel" not in json.dumps(q)
+                                    message = {"role": "assistant", "content": json.dumps(plan)}
                             else:
-                                assert q["messages"][-1]["role"] == "tool"
-                                message = {"role": "assistant", "content": "Verified answer"}
+                                assert "format" not in q and "Required execution planning policy" not in q["messages"][0]["content"]
+                                assert q["messages"][-1]["role"] == "user"
+                                data = json.loads(q["messages"][-1]["content"])
+                                assert data["toolResult"] == {"capability":"ptr_tool_1","result":{"utf8Bytes":7,"codePoints":3,"lineCount":2}}
+                                assert all("tool_calls" not in m for m in q["messages"])
+                                if scenario == "required_combined":
+                                    assert data["evidence"][0]["source"] == "S1"
+                                assert q["options"]["temperature"] == 0.2 and q["options"]["repeat_penalty"] == 1.1
+                                if scenario == "required_final_native":
+                                    message = {"role":"assistant","content":"","tool_calls":[{"function":tool}]}
+                                elif scenario == "required_final_echo":
+                                    message = {"role":"assistant","content":json.dumps({"capability":tool["name"],"arguments":tool["arguments"]})}
+                                else:
+                                    message = {"role": "assistant", "content": "Verified answer"}
                         elif self.server.scenario.startswith("agentic_"):
                             assert "_knowledgeRequest" not in q and "ng1.opaque" not in json.dumps(q) and "_knowledgeRoute" not in json.dumps(q)
                             sequence = {"agentic_tool_only": [1], "agentic_search_tool": [4, 1],
@@ -412,7 +440,9 @@ def main():
                         ("required_recover", True, 1), ("required_refuse", False, 0),
                         ("required_combined", True, 1), ("required_after_search", False, 0),
                         ("required_search_only", False, 0), ("required_ptr_only", True, 1),
-                        ("required_failed_result", False, 1)):
+                        ("required_failed_result", False, 1), ("required_decline", False, 0),
+                        ("required_native", False, 0), ("required_duplicate", False, 0), ("required_badargs", True, 1),
+                        ("required_thinking", True, 1), ("required_final_native", False, 1), ("required_final_echo", False, 1)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
@@ -430,7 +460,7 @@ def main():
                                 ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}) |
                                 ({"PMR_TEST_SINGLE_PTR":"1"} if scenario == "agentic_single_ptr_search" else {}) |
                                 ({"PMR_TEST_BUDGET":"256"} if scenario == "repair_no_budget" else {}) |
-                                ({"PMR_TEST_THINKING": "1"} if scenario in ("thinking", "thinking_truncated") else {}) |
+                                ({"PMR_TEST_THINKING": "1"} if scenario in ("thinking", "thinking_truncated", "required_thinking") else {}) |
                                 ({"PMR_TEST_BUDGET": scenario.split("_")[1],
                                   "PMR_EXECUTION_METRICS_LOG_ENABLED": "true", "PMR_PROMETHEUS_METRICS_ENABLED": "true"}
                                  if scenario.startswith("budget_") else {}) |
@@ -453,9 +483,14 @@ def main():
                             assert server.evidence_calls == int(scenario in ("required_combined", "required_after_search"))
                             assert ollama.rounds == {"required_recover": 3, "required_refuse": 2, "required_combined": 3,
                                 "required_after_search": 3, "required_search_only": 1, "required_ptr_only": 3,
-                                "required_failed_result": 1}[scenario]
+                                "required_failed_result": 1, "required_decline": 1, "required_native": 1,
+                                "required_duplicate": 2, "required_badargs": 3, "required_thinking": 2,
+                                "required_final_native": 2, "required_final_echo": 2}[scenario]
                             if expected:
                                 assert '"status":"completed"' in proc.stdout and "Verified answer" in proc.stdout
+                            elif scenario in ("required_final_native", "required_final_echo"):
+                                assert "stage=plan_final_" in proc.stderr
+                                assert '"status":"completed"' in proc.stdout
                             else:
                                 assert "failure_code=PMR_REQUIRED_TOOL_NOT_EXECUTED" in proc.stderr
                                 assert '"status":"completed"' not in proc.stdout
