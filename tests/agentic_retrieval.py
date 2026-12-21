@@ -148,7 +148,7 @@ with tempfile.TemporaryDirectory() as directory:
                     ("too_large", False, 0), ("thinking", True, 1),
                     ("prefix_clean", True, 1), ("prefix_unclosed", False, 1),
                     ("prefix_embedded", False, 1), ("prefix_repeated", False, 1),
-                    ("concise", True, 1)):
+                    ("concise", True, 1), ("required_no_scope", False, 0), ("required_no_workspace", False, 0)):
                 provider.scenario = model.scenario = scenario
                 provider.calls = model.rounds = 0
                 history_prompt = {"history_first": "1561", "history": "1561", "adaptive": "4300", "history_search": "2050",
@@ -158,6 +158,8 @@ with tempfile.TemporaryDirectory() as directory:
                     **({"PMR_TEST_NO_HISTORY": "1"} if scenario == "history_first" else {}),
                     **({"PMR_TEST_THINKING": "1"} if scenario == "thinking" else {}),
                     **({"PMR_TEST_PROFILE": "concise"} if scenario == "concise" else {}),
+                    **({"PMR_TEST_REQUIRED": "1"} if scenario.startswith("required_") else {}),
+                    **({"PMR_TEST_DEFERRED_PTR": "1", "PMR_TEST_REQUIRED_PTR_ONLY": "1", "PMR_TEST_REQUIRED_NO_WORKSPACE": "1"} if scenario == "required_no_workspace" else {}),
                     "PMR_TEST_DEFERRED": "1", "PMR_PTR_ENABLED": "false",
                     "PMR_PROVIDER_NOTE_URL": f"https://localhost:{provider.server_port}/evidence",
                     "PMR_PROVIDER_CA_FILE": str(p / "cert.pem"),
@@ -186,6 +188,8 @@ with tempfile.TemporaryDirectory() as directory:
                     assert "history_pairs_received=1 history_pairs_replayed=1" in run.stderr, run.stderr
                 if scenario == "adaptive":
                     assert "on-demand prompt allocation:" in run.stderr, run.stderr
+                if scenario.startswith("required_"):
+                    assert model.rounds == 0 and "stage=request_validation" in run.stderr
                 if scenario == "too_large":
                     assert model.rounds == 0 and "stage=context_budget" in run.stderr, run.stderr
                 if scenario.startswith("prefix_"):

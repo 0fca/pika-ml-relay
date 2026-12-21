@@ -767,6 +767,24 @@ static bool ground_request(json_object *messages, size_t user_index, json_object
     return ok;
 }
 
+/* Server-owned requirement, never taken from model output. */
+static bool require_computation(json_object *messages)
+{
+    json_object *system = json_object_array_get_idx(messages, 0);
+    const char *prior = string(field(system, "content"));
+    const char *rule = "\nRequired computation: a successful approved native PTR invocation is mandatory before answering. Use the exact original operands and only advertised capabilities; do not calculate manually or return an alleged result.";
+    if (!prior || !equals(field(system, "role"), "system")) return false;
+    size_t size = strlen(prior) + strlen(rule) + 1;
+    char *joined = malloc(size);
+    if (!joined) return false;
+    snprintf(joined, size, "%s%s", prior, rule);
+    json_object *updated = json_object_new_string(joined);
+    free(joined);
+    if (!updated) return false;
+    json_object_object_add(system, "content", updated);
+    return true;
+}
+
 bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, const char **failure_code)
 {
     if (failure_code) *failure_code = NULL;
@@ -775,7 +793,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     int round = 0, dispatched = 0;
     json_object *knowledge = NULL, *knowledge_entry = NULL, *knowledge_compute_entry = NULL, *search_call_id = NULL;
     const char *prefix_failure = "-", *argument_failure = NULL;
-    bool correction_used = false, correcting = false;
+    bool correction_used = false, correcting = false, required = false, ptr_completed = false;
     char correction_alias[AGENT_TOOL_ALIAS_SIZE] = {0};
     json_object *correction_system = NULL;
     size_t current_user_index = 0;
@@ -800,6 +818,12 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     json_object_object_del(request, "_knowledgeRequest");
     reason = "ptr_config";
     bool has_ptr = field(request, "_ptrScope") != NULL;
+    json_object *requirement = field(request, "_requireToolExecution");
+    if (has(request, "_requireToolExecution") &&
+        (!json_object_is_type(requirement, json_type_boolean) || !json_object_get_boolean(requirement) || !has_ptr)) goto cleanup;
+    required = requirement != NULL;
+    json_object_object_del(request, "_requireToolExecution");
+    if (required && !knowledge && !require_computation(messages)) goto cleanup;
     if (has_ptr) {
         ptr_status config_status = ptr_config_init(&config);
         if (config_status != PTR_OK) {
@@ -825,10 +849,12 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         if (!(selected = select_caps(scope, catalog))) goto stop;
     } else selected = json_object_new_array();
     if (knowledge) {
-        knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents and answer the factual question directly. Use for looking up information, values, names or versions, even if the answer contains numbers. No computation after search. No arguments.\",\"inputSchema\":{}}");
-        if (!knowledge_entry) goto stop;
-        json_object_object_add(knowledge_entry, "_knowledgeRoute", json_object_new_string("search"));
-        json_object_array_add(selected, json_object_get(knowledge_entry));
+        if (!required) {
+            knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents and answer the factual question directly. Use for looking up information, values, names or versions, even if the answer contains numbers. No computation after search. No arguments.\",\"inputSchema\":{}}");
+            if (!knowledge_entry) goto stop;
+            json_object_object_add(knowledge_entry, "_knowledgeRoute", json_object_new_string("search"));
+            json_object_array_add(selected, json_object_get(knowledge_entry));
+        }
         if (has_ptr) {
             knowledge_compute_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents THEN use an approved computational tool. Choose ONLY if the user explicitly asks to calculate, count, or transform data that must first be retrieved. Not for factual lookup or searching for a version. No arguments.\",\"inputSchema\":{}}");
             if (!knowledge_compute_entry) goto stop;
@@ -852,6 +878,10 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         json_object_object_add(options, "num_predict", json_object_new_int(remaining));
         /* No fourth capability is advertised. A fourth proposal is still rejected. */
         if (calls == AGENT_TOOL_MAX_CALLS) json_object_object_del(request, "tools");
+        if (required && !ptr_completed && !knowledge) {
+            json_object_object_add(options, "temperature", json_object_new_double(0.1));
+            json_object_object_del(options, "repeat_penalty");
+        }
         if (knowledge) {
             bool selecting = field(request, "tools") != NULL;
             execution_workspace_sampling(knowledge, options, selecting);
@@ -931,9 +961,17 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                 proposal = -1;
             }
         }
+        bool required_missing = !proposal && required && !ptr_completed;
+        if (required_missing) {
+            reason = "required_tool_missing";
+            log_info("M3 required tool invocation missing: correlation=%s round=%d correction_used=%d", correlation, round, correction_used);
+            correction_category = "required_tool_missing";
+            alias[0] = 0;
+            proposal = -1;
+        }
         if (proposal < 0) {
             if (correction_category) {
-                if (!textual) {
+                if (!textual && !required_missing) {
                     log_warn("M3 proposal arguments rejected: correlation=%s alias=%s category=%s correction_used=%d",
                         correlation, alias, argument_failure, correction_used);
                     json_object *bad_call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
@@ -943,13 +981,16 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                         break;
                     }
                 }
-                /* One correction per turn, only for a recognized advertised capability,
-                   with positive credit for both correction and final answer. */
+                /* One correction per turn: a recognized advertised alias, or an
+                   independent native selection for a missing required invocation.
+                   Reserve positive credit for correction and final answer. */
                 if (!correction_used && calls < AGENT_TOOL_MAX_CALLS &&
                     remaining > FOLLOWUP_RESERVE && has(request, "tools")) {
                     json_object *system = json_object_array_get_idx(messages, 0);
                     const char *prior = string(field(system, "content"));
-                    const char *instruction = textual ?
+                    const char *instruction = required_missing ?
+                        "\nYour previous response did not invoke an approved tool. No computation result is available. "
+                        "Re-evaluate the original task and emit exactly one native call to an advertised capability using only its actual argument schema. Do not answer yet." : textual ?
                         "\nYour previous answer printed a function schema or simulated a tool call. No such invocation executed. "
                         "Re-evaluate the original task independently using only the available data and advertised capabilities. "
                         "If a tool is needed, emit exactly one native call using its actual argument schema. "
@@ -964,7 +1005,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                     if (!joined) break;
                     size_t prefix = strlen(prior);
                     memcpy(joined, prior, prefix);
-                    if (textual) snprintf(joined + prefix, size - prefix, "%s", instruction);
+                    if (textual || required_missing) snprintf(joined + prefix, size - prefix, "%s", instruction);
                     else snprintf(joined + prefix, size - prefix, instruction, alias, correction_category);
                     json_object *updated = json_object_new_string(joined);
                     free(joined);
@@ -978,7 +1019,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                     snprintf(correction_alias, sizeof(correction_alias), "%s", alias);
                     correction_used = correcting = true;
                     log_info("M3 proposal correction scheduled: correlation=%s alias=%s remaining_output=%d",
-                        correlation, alias, remaining);
+                        correlation, *alias ? alias : "-", remaining);
                     json_object_put(response);
                     response = NULL;
                     continue;
@@ -988,11 +1029,12 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         }
         if (correcting) {
             reason = "proposal_correction_expected";
-            if (!proposal || strcmp(alias, correction_alias)) break;
+            if (!proposal || (*correction_alias && strcmp(alias, correction_alias))) break;
             correcting = false;
             log_info("M3 proposal correction accepted: correlation=%s alias=%s", correlation, alias);
         }
         if (!proposal) {
+            if (required && !ptr_completed) { reason = "required_tool_missing"; break; }
             const char *content = string(field(field(response, "message"), "content"));
             reason = "model_empty_answer";
             if (!content || !*content) break;
@@ -1057,7 +1099,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             /* Both routes share one query-bound search and one call charge.
                Remove both search aliases. Factual lookup closes all tools;
                only explicit search-then-compute preserves the pinned PTR set. */
-            size_t search_routes = knowledge_compute_entry ? 2 : 1;
+            size_t search_routes = (knowledge_entry != NULL) + (knowledge_compute_entry != NULL);
             json_object_array_del_idx(selected, json_object_array_length(selected)-search_routes, search_routes);
             bool tools_available = compute_after_search && json_object_array_length(selected) > 0 &&
                 calls + 1 < AGENT_TOOL_MAX_CALLS;
@@ -1068,7 +1110,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             reason = "grounded_request";
             bool grounded = ground_request(messages, current_user_index, knowledge, evidence, tools_available);
             json_object_put(evidence);
-            if (!grounded) break;
+            if (!grounded || (required && !ptr_completed && !require_computation(messages))) break;
             log_info("M3 grounded answer preparation: correlation=%s route=%s remaining_tools=%zu", correlation,
                 compute_after_search ? "search_then_compute" : "search_only",
                 tools_available ? json_object_array_length(selected) : 0);
@@ -1123,6 +1165,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         response = NULL;
         reason = "tool_completed_event";
         if (!sent) break;
+        ptr_completed = true;
         ++calls;
     }
 stop:
@@ -1130,6 +1173,8 @@ stop:
     pthread_join(watcher, NULL);
 cleanup:
     if (!ok) {
+        if (required && !ptr_completed && failure_code && !*failure_code)
+            *failure_code = "PMR_REQUIRED_TOOL_NOT_EXECUTED";
         if (atomic_load(&turn.cancelled)) em_terminal_hint(EM_CANCELLED);
         else if (ptr_mono_ms() >= deadline) em_terminal_hint(EM_TIMEOUT);
         const char *serialized = request ? json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN) : NULL;

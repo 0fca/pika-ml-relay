@@ -211,7 +211,36 @@ def main():
                             tool["name"] = "ptr_tool_2"
                         if self.server.scenario == "multi" and self.server.rounds == 2:
                             tool["name"] = "ptr_tool_2"
-                        if self.server.scenario.startswith("agentic_"):
+                        if self.server.scenario.startswith("required_"):
+                            scenario = self.server.scenario
+                            n = self.server.rounds
+                            assert "_requireToolExecution" not in q and "requireToolExecution" not in q
+                            assert "ng1.opaque" not in json.dumps(q)
+                            assert "manual-answer-sentinel" not in json.dumps(q)
+                            names = [t["function"]["name"] for t in q["tools"]]
+                            assert "knowledge_search" not in names
+                            if n == 1:
+                                assert "required" in q["messages"][0]["content"].lower() or "requires" in q["messages"][0]["content"].lower()
+                                assert ("knowledge_search_then_compute" in names) == (scenario != "required_ptr_only")
+                            if (scenario in ("required_recover", "required_ptr_only") and n == 1) or scenario == "required_refuse":
+                                message = {"role": "assistant", "content": "manual-answer-sentinel"}
+                            elif scenario in ("required_combined", "required_after_search", "required_search_only") and n == 1:
+                                name = "knowledge_search" if scenario == "required_search_only" else "knowledge_search_then_compute"
+                                message = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": {}}}]}
+                            elif scenario == "required_after_search" and n in (2, 3):
+                                assert server.evidence_calls == 1 and server.executions == 0
+                                assert "Required computation" in q["messages"][0]["content"]
+                                message = {"role": "assistant", "content": "manual-answer-sentinel"}
+                            elif server.executions == 0:
+                                if scenario in ("required_recover", "required_ptr_only"):
+                                    assert "previous response did not invoke" in q["messages"][0]["content"]
+                                if scenario == "required_combined":
+                                    assert server.evidence_calls == 1 and "Required computation" in q["messages"][0]["content"]
+                                message = {"role": "assistant", "content": "", "tool_calls": [{"function": tool}]}
+                            else:
+                                assert q["messages"][-1]["role"] == "tool"
+                                message = {"role": "assistant", "content": "Verified answer"}
+                        elif self.server.scenario.startswith("agentic_"):
                             assert "_knowledgeRequest" not in q and "ng1.opaque" not in json.dumps(q) and "_knowledgeRoute" not in json.dumps(q)
                             sequence = {"agentic_tool_only": [1], "agentic_search_tool": [4, 1],
                                         "agentic_tool_search": [1, 3], "agentic_duplicate_search_id": [4, 1],
@@ -379,19 +408,25 @@ def main():
                         ("cancel_after_tool", False, 1), ("timeout", False, 0),
                         ("agentic_tool_only", True, 1), ("agentic_search_tool", True, 1), ("agentic_tool_search", True, 1), ("agentic_duplicate_search_id", False, 0),
                         ("agentic_search_only", True, 0), ("agentic_search_only_reject_ptr", False, 0), ("agentic_legacy_alias", False, 0), ("agentic_single_ptr_search", True, 0),
-                        ("agentic_repair_after_search", True, 1)):
+                        ("agentic_repair_after_search", True, 1),
+                        ("required_recover", True, 1), ("required_refuse", False, 0),
+                        ("required_combined", True, 1), ("required_after_search", False, 0),
+                        ("required_search_only", False, 0), ("required_ptr_only", True, 1),
+                        ("required_failed_result", False, 1)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
                         server.evidence_calls = 0
-                        server.bad = scenario if scenario in ("wrong_result", "stale") else None
+                        server.bad = "wrong_result" if scenario == "required_failed_result" else scenario if scenario in ("wrong_result", "stale") else None
                         proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
                             env=env | {"PMR_TEST_OLLAMA_URL": f"http://127.0.0.1:{ollama.server_port}/api/chat"} |
                                 ({"PMR_TEST_DEFERRED":"1", "PMR_TEST_DEFERRED_PTR":"1",
                                   "PMR_PROVIDER_NOTE_URL":f"https://localhost:{server.server_port}/evidence",
                                   "PMR_PROVIDER_CA_FILE":str(p / "ca.crt"),
                                   "PMR_PROVIDER_CLIENT_CERT":str(p / "client.crt"),
-                                  "PMR_PROVIDER_CLIENT_KEY":str(p / "client.key")} if scenario.startswith("agentic_") else {}) |
+                                  "PMR_PROVIDER_CLIENT_KEY":str(p / "client.key")} if scenario.startswith(("agentic_", "required_")) else {}) |
+                                ({"PMR_TEST_REQUIRED":"1"} if scenario.startswith("required_") else {}) |
+                                ({"PMR_TEST_REQUIRED_PTR_ONLY":"1"} if scenario == "required_ptr_only" else {}) |
                                 ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}) |
                                 ({"PMR_TEST_SINGLE_PTR":"1"} if scenario == "agentic_single_ptr_search" else {}) |
                                 ({"PMR_TEST_BUDGET":"256"} if scenario == "repair_no_budget" else {}) |
@@ -413,6 +448,19 @@ def main():
                         assert (proc.returncode == 0) == expected, (scenario, proc.stdout, proc.stderr)
                         assert server.executions == calls, (scenario, server.executions)
                         assert ('"done":true' in proc.stdout) == expected, (scenario, proc.stdout)
+                        if scenario.startswith("required_"):
+                            assert "manual-answer-sentinel" not in proc.stdout + proc.stderr
+                            assert server.evidence_calls == int(scenario in ("required_combined", "required_after_search"))
+                            assert ollama.rounds == {"required_recover": 3, "required_refuse": 2, "required_combined": 3,
+                                "required_after_search": 3, "required_search_only": 1, "required_ptr_only": 3,
+                                "required_failed_result": 1}[scenario]
+                            if expected:
+                                assert '"status":"completed"' in proc.stdout and "Verified answer" in proc.stdout
+                            else:
+                                assert "failure_code=PMR_REQUIRED_TOOL_NOT_EXECUTED" in proc.stderr
+                                assert '"status":"completed"' not in proc.stdout
+                            print(scenario, "passed")
+                            continue
                         if scenario == "cancel_after_tool":
                             assert ollama.rounds == 1
                             assert 'pmr_execution_duration_seconds_count{phase="turn",outcome="cancelled"} 1' in proc.stdout

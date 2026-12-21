@@ -77,6 +77,14 @@ int main(void)
         }
         if (getenv("PMR_TEST_DEFERRED_PTR"))
             json_object_object_add(root, "toolScope", json_object_get(json_object_object_get(request, "_ptrScope")));
+        if (getenv("PMR_TEST_REQUIRED"))
+            json_object_object_add(root, "requireToolExecution", json_object_new_boolean(true));
+        if (getenv("PMR_TEST_REQUIRED_PTR_ONLY")) {
+            json_object_object_del(root, "retrievalMode");
+            json_object_object_add(root, "knowledgeSources", json_object_new_array());
+        }
+        if (getenv("PMR_TEST_REQUIRED_NO_WORKSPACE"))
+            json_object_object_del(root, "workspaceHistory");
         const char *wire = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
         char *prepared = execution_prepare(wire, strlen(wire), NULL, &left, &structured, &sources, &tools);
         json_object_put(root);
