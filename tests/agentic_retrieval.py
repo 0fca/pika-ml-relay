@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as directory:
     class Model(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             wire = self.rfile.read(int(self.headers["Content-Length"]))
-            assert b"ng1.opaque" not in wire and b"_knowledgeRequest" not in wire
+            assert b"ng1.opaque" not in wire and b"_knowledgeRequest" not in wire and b"_knowledgeRoute" not in wire
             q = json.loads(wire)
             self.server.rounds += 1
             assert q["think"] is (self.server.scenario == "thinking")
@@ -57,19 +57,26 @@ with tempfile.TemporaryDirectory() as directory:
                 assert len(q["tools"]) == 1
                 tool = q["tools"][0]["function"]
                 assert "Search the authorized" in tool["description"]
+                assert tool["name"] == "knowledge_search"
             if self.server.scenario in ("history", "adaptive", "history_search"):
                 assert q["messages"][1]["role"] == "user"
                 assert q["messages"][2] == {"role": "assistant", "content": "The example version is test333 [S1]."}
                 assert len(wire) + 512 + q["options"]["num_predict"] <= 8192
             if self.server.scenario in ("direct", "history", "adaptive"):
                 message = {"role": "assistant", "content": "Direct answer"}
-            elif self.server.rounds == 1 or self.server.scenario == "repeat" or (self.server.scenario in ("arguments", "repair_search") and self.server.rounds == 2):
-                name = "ptr_tool_1"
+            elif self.server.scenario == "textual_search" and self.server.rounds == 1:
+                message = {"role": "assistant", "content": "Tool: " + json.dumps(q["tools"]) + " fabricated-search-sentinel"}
+            elif self.server.rounds == 1 or self.server.scenario == "repeat" or (self.server.scenario in ("arguments", "repair_search", "textual_search") and self.server.rounds == 2):
+                name = "ptr_tool_1" if self.server.scenario == "legacy_alias" else "knowledge_search"
                 args = {"query": "widen scope"} if self.server.scenario == "arguments" or (self.server.scenario == "repair_search" and self.server.rounds == 1) else {}
                 if self.server.rounds == 2 and self.server.scenario in ("arguments", "repair_search"):
                     assert provider.calls == 0
-                    assert "previous proposal for ptr_tool_1 was rejected" in q["messages"][0]["content"]
+                    assert "previous proposal for knowledge_search was rejected" in q["messages"][0]["content"]
                     assert "widen scope" not in json.dumps(q)
+                if self.server.scenario == "textual_search":
+                    assert provider.calls == 0
+                    assert "printed a function schema" in q["messages"][0]["content"]
+                    assert "fabricated-search-sentinel" not in json.dumps(q)
                 message = {"role": "assistant", "content": "", "tool_calls": [
                     {"function": {"name": name, "arguments": args}}]}
             else:
@@ -127,7 +134,7 @@ with tempfile.TemporaryDirectory() as directory:
             for scenario, expected, calls in (("direct", True, 0), ("search", True, 1),
                     ("empty", True, 1), ("partial", True, 1), ("partial_empty", True, 1),
                     ("partial_irrelevant", True, 1), ("omitted", True, 1),
-                    ("denied", False, 1), ("invalid_flag", False, 1), ("arguments", False, 0), ("repair_search", True, 1), ("repeat", False, 1),
+                    ("denied", False, 1), ("invalid_flag", False, 1), ("legacy_alias", False, 0), ("arguments", False, 0), ("repair_search", True, 1), ("textual_search", True, 1), ("repeat", False, 1),
                     ("history_first", True, 1), ("history", True, 0), ("adaptive", True, 0), ("history_search", True, 1),
                     ("too_large", False, 0), ("thinking", True, 1),
                     ("prefix_clean", True, 1), ("prefix_unclosed", False, 1),
@@ -162,6 +169,8 @@ with tempfile.TemporaryDirectory() as directory:
                     assert len(metadata["sources"]) == (0 if skipped or scenario in ("empty", "partial_empty") else 1)
                     if not skipped:
                         assert f"retrieval_complete={int(not partial)}" in run.stderr, run.stderr
+                if scenario == "legacy_alias":
+                    assert model.rounds == 1 and "stage=proposal_unknown_alias" in run.stderr
                 if scenario == "invalid_flag":
                     assert model.rounds == 1 and "knowledge-sources " not in run.stdout
                 if scenario in ("history", "adaptive", "history_search"):
@@ -181,12 +190,15 @@ with tempfile.TemporaryDirectory() as directory:
                     assert run.stdout.count('"thinking":"Typed mock thinking"') == 2
                     assert "Typed mock thinking" not in run.stderr
                 if expected and calls:
-                    assert model.rounds == (3 if scenario == "repair_search" else 2) and "M3 grounded answer preparation:" in run.stderr
+                    assert model.rounds == (3 if scenario in ("repair_search", "textual_search") else 2) and "M3 grounded answer preparation:" in run.stderr
                 if scenario in ("arguments", "repair_search"):
                     assert "category=unexpected_field" in run.stderr
                     assert run.stderr.count("M3 proposal correction scheduled:") == 1
                     assert "widen scope" not in run.stdout + run.stderr
                     assert model.rounds == (3 if expected else 2)
+                if scenario == "textual_search":
+                    assert "M3 textual tool output rejected" in run.stderr
+                    assert "fabricated-search-sentinel" not in run.stdout + run.stderr
                 print(scenario, "passed")
         finally:
             provider.shutdown()

@@ -36,6 +36,8 @@ int main(void)
     if (getenv("PMR_TEST_SMALL_CONTEXT"))
         json_object_object_add(json_object_object_get(request, "options"), "num_ctx", json_object_new_int(4096));
     json_object_object_add(request, "_ptrScope", json_tokener_parse("{\"mode\":\"readOnly\",\"capabilities\":[{\"toolId\":\"fixture.text_stats\",\"toolVersion\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},{\"toolId\":\"fixture.text_reverse\",\"toolVersion\":1,\"digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}"));
+    if (getenv("PMR_TEST_SINGLE_PTR"))
+        json_object_array_del_idx(json_object_object_get(json_object_object_get(request, "_ptrScope"), "capabilities"), 1, 1);
     const char *question = getenv("PMR_TEST_QUESTION");
     if (question) {
         json_object *user = json_object_array_get_idx(json_object_object_get(request, "messages"), 1);

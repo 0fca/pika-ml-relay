@@ -17,6 +17,8 @@
 #define RESULT_CONTEXT_RESERVE 4608
 #define RESULT_ENVELOPE_RESERVE 512
 #define MODEL_CALL_ID_LIMIT 128U
+#define KNOWLEDGE_SEARCH_ALIAS "knowledge_search"
+#define KNOWLEDGE_COMPUTE_ALIAS "knowledge_search_then_compute"
 
 static json_object *field(json_object *object, const char *key)
 {
@@ -217,7 +219,19 @@ static json_object *select_caps(json_object *scope, json_object *root)
     }
     return selected;
 }
-static void alias_for(size_t i, char alias[24]) { snprintf(alias, 24, "ptr_tool_%u", (unsigned)i + 1); }
+/* Only PMR-created entries carry _knowledgeRoute. Discovered PTR
+   capabilities have a validated closed catalog shape and retain their pins
+   and existing ordinal aliases. Never derive names from catalog data. */
+static void alias_for(json_object *selected, size_t i, char alias[AGENT_TOOL_ALIAS_SIZE])
+{
+    json_object *cap = json_object_array_get_idx(selected, i);
+    if (!pin_valid(cap) && equals(field(cap, "_knowledgeRoute"), "search"))
+        snprintf(alias, AGENT_TOOL_ALIAS_SIZE, "%s", KNOWLEDGE_SEARCH_ALIAS);
+    else if (!pin_valid(cap) && equals(field(cap, "_knowledgeRoute"), "compute"))
+        snprintf(alias, AGENT_TOOL_ALIAS_SIZE, "%s", KNOWLEDGE_COMPUTE_ALIAS);
+    else
+        snprintf(alias, AGENT_TOOL_ALIAS_SIZE, "ptr_tool_%u", (unsigned)i + 1);
+}
 static json_object *schemas(json_object *selected)
 {
     json_object *tools = json_object_new_array();
@@ -225,7 +239,7 @@ static json_object *schemas(json_object *selected)
         json_object *cap = json_object_array_get_idx(selected, i), *schema = field(cap, "inputSchema");
         json_object *tool = json_object_new_object(), *fn = json_object_new_object();
         json_object *params = json_object_new_object(), *properties = json_object_new_object(), *required = json_object_new_array();
-        char alias[24]; alias_for(i, alias);
+        char alias[AGENT_TOOL_ALIAS_SIZE]; alias_for(selected, i, alias);
         json_object_object_add(tool, "type", json_object_new_string("function"));
         json_object_object_add(tool, "function", fn);
         json_object_object_add(fn, "name", json_object_new_string(alias));
@@ -355,9 +369,10 @@ json_object *agent_tool_parse(const char *data, size_t length)
    This is a rejection signal only: never convert textual arguments into a
    native proposal. Keep parsing work bounded and recognize only advertised
    aliases in a complete JSON function wrapper. A plain mention is harmless. */
-static int textual_tool_schema(const char *answer, json_object *selected, char alias[24])
+static int textual_tool_schema(const char *answer, json_object *selected, char alias[AGENT_TOOL_ALIAS_SIZE])
 {
-    if (!answer || !strstr(answer, "\"ptr_tool_") || !json_object_array_length(selected)) return 0;
+    if (!answer || !json_object_array_length(selected) ||
+        (!strstr(answer, "\"ptr_tool_") && !strstr(answer, "\"knowledge_search"))) return 0;
     const char *end = answer + strlen(answer);
     int found = 0;
     unsigned candidates = 0;
@@ -374,14 +389,14 @@ static int textual_tool_schema(const char *answer, json_object *selected, char a
             (json_object_is_type(field(fn, "parameters"), json_type_object) ||
              json_object_is_type(field(fn, "arguments"), json_type_object))) {
             for (size_t i = 0; i < json_object_array_length(selected); ++i) {
-                char expected[24];
-                alias_for(i, expected);
+                char expected[AGENT_TOOL_ALIAS_SIZE];
+                alias_for(selected, i, expected);
                 if (strcmp(name, expected)) continue;
                 if (found && strcmp(alias, expected)) {
                     json_object_put(obj);
                     return 2; /* Multiple distinct aliases: never guess the intended one. */
                 }
-                snprintf(alias, 24, "%s", expected);
+                snprintf(alias, AGENT_TOOL_ALIAS_SIZE, "%s", expected);
                 found = 1;
                 break;
             }
@@ -401,7 +416,7 @@ static bool model_call_id_valid(const char *id)
 }
 
 static int proposal_checked(json_object *response, json_object *selected, json_object **entry,
-    json_object **arguments, char alias[24], const char **reason, const char **argument_failure)
+    json_object **arguments, char alias[AGENT_TOOL_ALIAS_SIZE], const char **reason, const char **argument_failure)
 {
     *entry = NULL;
     *arguments = NULL;
@@ -429,7 +444,7 @@ static int proposal_checked(json_object *response, json_object *selected, json_o
     json_object *args = field(fn, "arguments");
     *reason = "proposal_unknown_alias";
     for (size_t i = 0; i < json_object_array_length(selected); i++) {
-        alias_for(i, alias);
+        alias_for(selected, i, alias);
         if (!equals(field(fn, "name"), alias)) continue;
         json_object *cap = json_object_array_get_idx(selected, i);
         *reason = "proposal_arguments";
@@ -443,7 +458,7 @@ static int proposal_checked(json_object *response, json_object *selected, json_o
 }
 
 int agent_tool_proposal(json_object *response, json_object *selected, json_object **entry,
-    json_object **arguments, char alias[24])
+    json_object **arguments, char alias[AGENT_TOOL_ALIAS_SIZE])
 {
     const char *reason = NULL, *argument_failure = NULL;
     return proposal_checked(response, selected, entry, arguments, alias, &reason, &argument_failure);
@@ -761,7 +776,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     json_object *knowledge = NULL, *knowledge_entry = NULL, *knowledge_compute_entry = NULL, *search_call_id = NULL;
     const char *prefix_failure = "-", *argument_failure = NULL;
     bool correction_used = false, correcting = false;
-    char correction_alias[24] = {0};
+    char correction_alias[AGENT_TOOL_ALIAS_SIZE] = {0};
     json_object *correction_system = NULL;
     size_t current_user_index = 0;
     bool retrieval_done = false;
@@ -812,10 +827,12 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     if (knowledge) {
         knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents and answer the factual question directly. Use for looking up information, values, names or versions, even if the answer contains numbers. No computation after search. No arguments.\",\"inputSchema\":{}}");
         if (!knowledge_entry) goto stop;
+        json_object_object_add(knowledge_entry, "_knowledgeRoute", json_object_new_string("search"));
         json_object_array_add(selected, json_object_get(knowledge_entry));
         if (has_ptr) {
             knowledge_compute_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents THEN use an approved computational tool. Choose ONLY if the user explicitly asks to calculate, count, or transform data that must first be retrieved. Not for factual lookup or searching for a version. No arguments.\",\"inputSchema\":{}}");
             if (!knowledge_compute_entry) goto stop;
+            json_object_object_add(knowledge_compute_entry, "_knowledgeRoute", json_object_new_string("compute"));
             json_object_array_add(selected, json_object_get(knowledge_compute_entry));
         }
     }
@@ -886,7 +903,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         if (!charged) break;
         evaluated += used;
         json_object *entry = NULL, *args = NULL;
-        char alias[24];
+        char alias[AGENT_TOOL_ALIAS_SIZE];
         int proposal = proposal_checked(response, selected, &entry, &args, alias, &reason, &argument_failure);
         const char *correction_category = argument_failure;
         bool textual = false;

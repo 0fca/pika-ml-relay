@@ -212,13 +212,16 @@ def main():
                         if self.server.scenario == "multi" and self.server.rounds == 2:
                             tool["name"] = "ptr_tool_2"
                         if self.server.scenario.startswith("agentic_"):
-                            assert "_knowledgeRequest" not in q and "ng1.opaque" not in json.dumps(q)
+                            assert "_knowledgeRequest" not in q and "ng1.opaque" not in json.dumps(q) and "_knowledgeRoute" not in json.dumps(q)
                             sequence = {"agentic_tool_only": [1], "agentic_search_tool": [4, 1],
                                         "agentic_tool_search": [1, 3], "agentic_duplicate_search_id": [4, 1],
-                                        "agentic_search_only": [3], "agentic_search_only_reject_ptr": [3, 1],
+                                        "agentic_search_only": [3], "agentic_search_only_reject_ptr": [3, 1], "agentic_legacy_alias": [3], "agentic_single_ptr_search": [3],
                                         "agentic_repair_after_search": [4, 1, 1]}[self.server.scenario]
                             if self.server.rounds == 1:
                                 assert server.evidence_calls == 0
+                                ptr_names = ["ptr_tool_1"] if self.server.scenario == "agentic_single_ptr_search" else ["ptr_tool_1", "ptr_tool_2"]
+                                assert [t["function"]["name"] for t in q["tools"]] == ptr_names + ["knowledge_search", "knowledge_search_then_compute"]
+                                assert all(t["function"]["parameters"]["properties"] == {} for t in q["tools"][-2:])
                             prior = sequence[:self.server.rounds - 1]
                             search_done = 3 in prior or 4 in prior
                             if search_done:
@@ -226,7 +229,7 @@ def main():
                                 data = json.loads(q["messages"][1]["content"])
                                 assert set(data) == {"question", "evidence"} and data["question"] == "What is the login?"
                                 assert data["evidence"] and data["evidence"][0]["source"] == "S1"
-                                assert all(m.get("tool_name") not in ("ptr_tool_3", "ptr_tool_4") for m in q["messages"])
+                                assert all(m.get("tool_name") not in ("knowledge_search", "knowledge_search_then_compute") for m in q["messages"])
                                 if 4 in prior:
                                     assert [t["function"]["name"] for t in q["tools"]] == ["ptr_tool_1", "ptr_tool_2"]
                                 else:
@@ -237,7 +240,7 @@ def main():
                                     assert json.loads(q["messages"][-1]["content"])["codePoints"] == 3
                             if self.server.rounds <= len(sequence):
                                 choice = sequence[self.server.rounds - 1]
-                                tool = {"name": f"ptr_tool_{choice}", "arguments": {} if choice in (3, 4) else {"text": "Ł😀\n"}}
+                                tool = {"name": {3: "knowledge_search", 4: "knowledge_search_then_compute"}.get(choice, f"ptr_tool_{choice}"), "arguments": {} if choice in (3, 4) else {"text": "Ł😀\n"}}
                                 if self.server.scenario == "agentic_repair_after_search":
                                     if self.server.rounds == 2:
                                         tool["arguments"] = {"text": False}
@@ -245,6 +248,8 @@ def main():
                                         assert "previous proposal for ptr_tool_1 was rejected" in q["messages"][0]["content"]
                                         assert server.executions == 0
                                         assert len(q["messages"]) == 2
+                                if self.server.scenario == "agentic_legacy_alias":
+                                    tool["name"] = "ptr_tool_3"
                                 proposal = {"function": tool}
                                 if self.server.scenario == "agentic_duplicate_search_id":
                                     proposal["id"] = "same_call"
@@ -362,7 +367,7 @@ def main():
                         ("number_only", True, 1), ("number_with_evidence", True, 1), ("sentence", True, 1),
                         ("cancel_after_tool", False, 1), ("timeout", False, 0),
                         ("agentic_tool_only", True, 1), ("agentic_search_tool", True, 1), ("agentic_tool_search", True, 1), ("agentic_duplicate_search_id", False, 0),
-                        ("agentic_search_only", True, 0), ("agentic_search_only_reject_ptr", False, 0),
+                        ("agentic_search_only", True, 0), ("agentic_search_only_reject_ptr", False, 0), ("agentic_legacy_alias", False, 0), ("agentic_single_ptr_search", True, 0),
                         ("agentic_repair_after_search", True, 1)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
@@ -377,6 +382,7 @@ def main():
                                   "PMR_PROVIDER_CLIENT_CERT":str(p / "client.crt"),
                                   "PMR_PROVIDER_CLIENT_KEY":str(p / "client.key")} if scenario.startswith("agentic_") else {}) |
                                 ({"PMR_TEST_SMALL_CONTEXT": "1"} if scenario == "small_context" else {}) |
+                                ({"PMR_TEST_SINGLE_PTR":"1"} if scenario == "agentic_single_ptr_search" else {}) |
                                 ({"PMR_TEST_BUDGET":"256"} if scenario == "repair_no_budget" else {}) |
                                 ({"PMR_TEST_THINKING": "1"} if scenario in ("thinking", "thinking_truncated") else {}) |
                                 ({"PMR_TEST_BUDGET": scenario.split("_")[1],
@@ -437,7 +443,7 @@ def main():
                         if expected:
                             if calls:
                                 assert '"status":"completed"' in proc.stdout
-                            extra = int(scenario in ("agentic_search_tool", "agentic_tool_search", "agentic_search_only", "agentic_repair_after_search"))
+                            extra = int(scenario in ("agentic_search_tool", "agentic_tool_search", "agentic_search_only", "agentic_repair_after_search", "agentic_single_ptr_search"))
                             assert ollama.rounds == calls + 1 + extra + int(scenario in ("repair_success", "repair_missing", "agentic_repair_after_search", "text_leak_repair"))
                             if scenario.startswith("agentic_"):
                                 assert server.evidence_calls == extra
@@ -474,6 +480,7 @@ def main():
                                 "duplicate_id": "proposal_duplicate_id",
                                 "agentic_duplicate_search_id": "proposal_duplicate_id",
                                 "agentic_search_only_reject_ptr": "proposal_unknown_alias",
+                                "agentic_legacy_alias": "proposal_unknown_alias",
                                 "thinking_truncated": "model_exchange",
                                 "unexpected_thinking": "model_exchange",
                                 "truncated": "model_exchange",
