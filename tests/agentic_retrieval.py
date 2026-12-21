@@ -63,9 +63,13 @@ with tempfile.TemporaryDirectory() as directory:
                 assert len(wire) + 512 + q["options"]["num_predict"] <= 8192
             if self.server.scenario in ("direct", "history", "adaptive"):
                 message = {"role": "assistant", "content": "Direct answer"}
-            elif self.server.rounds == 1 or self.server.scenario == "repeat":
+            elif self.server.rounds == 1 or self.server.scenario == "repeat" or (self.server.scenario in ("arguments", "repair_search") and self.server.rounds == 2):
                 name = "ptr_tool_1"
-                args = {"query": "widen scope"} if self.server.scenario == "arguments" else {}
+                args = {"query": "widen scope"} if self.server.scenario == "arguments" or (self.server.scenario == "repair_search" and self.server.rounds == 1) else {}
+                if self.server.rounds == 2 and self.server.scenario in ("arguments", "repair_search"):
+                    assert provider.calls == 0
+                    assert "previous proposal for ptr_tool_1 was rejected" in q["messages"][0]["content"]
+                    assert "widen scope" not in json.dumps(q)
                 message = {"role": "assistant", "content": "", "tool_calls": [
                     {"function": {"name": name, "arguments": args}}]}
             else:
@@ -123,7 +127,7 @@ with tempfile.TemporaryDirectory() as directory:
             for scenario, expected, calls in (("direct", True, 0), ("search", True, 1),
                     ("empty", True, 1), ("partial", True, 1), ("partial_empty", True, 1),
                     ("partial_irrelevant", True, 1), ("omitted", True, 1),
-                    ("denied", False, 1), ("invalid_flag", False, 1), ("arguments", False, 0), ("repeat", False, 1),
+                    ("denied", False, 1), ("invalid_flag", False, 1), ("arguments", False, 0), ("repair_search", True, 1), ("repeat", False, 1),
                     ("history_first", True, 1), ("history", True, 0), ("adaptive", True, 0), ("history_search", True, 1),
                     ("too_large", False, 0), ("thinking", True, 1),
                     ("prefix_clean", True, 1), ("prefix_unclosed", False, 1),
@@ -177,7 +181,12 @@ with tempfile.TemporaryDirectory() as directory:
                     assert run.stdout.count('"thinking":"Typed mock thinking"') == 2
                     assert "Typed mock thinking" not in run.stderr
                 if expected and calls:
-                    assert model.rounds == 2 and "M3 grounded answer preparation:" in run.stderr
+                    assert model.rounds == (3 if scenario == "repair_search" else 2) and "M3 grounded answer preparation:" in run.stderr
+                if scenario in ("arguments", "repair_search"):
+                    assert "category=unexpected_field" in run.stderr
+                    assert run.stderr.count("M3 proposal correction scheduled:") == 1
+                    assert "widen scope" not in run.stdout + run.stderr
+                    assert model.rounds == (3 if expected else 2)
                 print(scenario, "passed")
         finally:
             provider.shutdown()

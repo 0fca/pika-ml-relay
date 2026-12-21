@@ -96,21 +96,32 @@ static bool schema_valid(json_object *schema)
     }
     return true;
 }
-static bool values_valid(json_object *schema, json_object *values)
+/* Fixed diagnostic categories only. Never return names or values from a proposal. */
+static const char *values_failure(json_object *schema, json_object *values)
 {
-    if (!json_object_is_type(values, json_type_object) ||
-        json_object_object_length(values) != json_object_object_length(schema)) return false;
+    if (!json_object_is_type(values, json_type_object)) return "not_object";
+    json_object_object_foreach(values, supplied_key, supplied_value) {
+        (void)supplied_value;
+        if (!has(schema, supplied_key)) return "unexpected_field";
+    }
     json_object_object_foreach(schema, key, kind) {
+        if (!has(values, key)) return "missing_field";
         json_object *v = field(values, key);
         if (equals(kind, "string")) {
+            if (!json_object_is_type(v, json_type_string)) return "wrong_type";
             const char *s = string(v);
-            if (!s || strlen(s) > 4096) return false;
+            if (!s) return "invalid_string";
+            if (strlen(s) > 4096) return "string_limit";
         } else if (equals(kind, "integer")) {
-            if (!json_object_is_type(v, json_type_int) || json_object_get_int64(v) < INT_MIN ||
-                json_object_get_int64(v) > INT_MAX) return false;
-        } else if (!json_object_is_type(v, json_type_boolean)) return false;
+            if (!json_object_is_type(v, json_type_int)) return "wrong_type";
+            if (json_object_get_int64(v) < INT_MIN || json_object_get_int64(v) > INT_MAX) return "integer_range";
+        } else if (!json_object_is_type(v, json_type_boolean)) return "wrong_type";
     }
-    return true;
+    return NULL;
+}
+static bool values_valid(json_object *schema, json_object *values)
+{
+    return !values_failure(schema, values);
 }
 static bool catalog_engines_valid(json_object *root)
 {
@@ -350,10 +361,11 @@ static bool model_call_id_valid(const char *id)
 }
 
 static int proposal_checked(json_object *response, json_object *selected, json_object **entry,
-    json_object **arguments, char alias[24], const char **reason)
+    json_object **arguments, char alias[24], const char **reason, const char **argument_failure)
 {
     *entry = NULL;
     *arguments = NULL;
+    *argument_failure = NULL;
     *reason = "proposal_message";
     json_object *message = field(response, "message");
     if (has(response, "tool_calls") || !equals(field(message, "role"), "assistant") ||
@@ -381,7 +393,8 @@ static int proposal_checked(json_object *response, json_object *selected, json_o
         if (!equals(field(fn, "name"), alias)) continue;
         json_object *cap = json_object_array_get_idx(selected, i);
         *reason = "proposal_arguments";
-        if (!values_valid(field(cap, "inputSchema"), args)) return -1;
+        *argument_failure = values_failure(field(cap, "inputSchema"), args);
+        if (*argument_failure) return -1;
         *entry = cap;
         *arguments = args;
         return 1;
@@ -392,8 +405,8 @@ static int proposal_checked(json_object *response, json_object *selected, json_o
 int agent_tool_proposal(json_object *response, json_object *selected, json_object **entry,
     json_object **arguments, char alias[24])
 {
-    const char *reason = NULL;
-    return proposal_checked(response, selected, entry, arguments, alias, &reason);
+    const char *reason = NULL, *argument_failure = NULL;
+    return proposal_checked(response, selected, entry, arguments, alias, &reason, &argument_failure);
 }
 
 typedef struct {
@@ -706,7 +719,10 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     const char *reason = "invalid_prepared_request";
     int round = 0, dispatched = 0;
     json_object *knowledge = NULL, *knowledge_entry = NULL, *knowledge_compute_entry = NULL, *search_call_id = NULL;
-    const char *prefix_failure = "-";
+    const char *prefix_failure = "-", *argument_failure = NULL;
+    bool correction_used = false, correcting = false;
+    char correction_alias[24] = {0};
+    json_object *correction_system = NULL;
     size_t current_user_index = 0;
     bool retrieval_done = false;
     em_phase model_phase = EM_INITIAL;
@@ -767,7 +783,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     json_object_object_add(request, "stream", json_object_new_boolean(true));
     json_object_object_add(request, "tools", schemas(selected));
 
-    for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS; calls++) {
+    for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS;) {
         reason = "output_budget_exhausted";
         if (remaining < 1) break;
         reason = "cancelled";
@@ -782,14 +798,28 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         reason = calls == 0 ? "initial_context_budget" : "followup_context_budget";
         agent_budget plan = agent_budget_plan(ctx, strlen(json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN)), remaining, calls == 0);
         int round_limit = plan.limit;
+        if (correcting && plan.reserve < FOLLOWUP_RESERVE) {
+            plan.reserve = FOLLOWUP_RESERVE;
+            if (round_limit > remaining - plan.reserve) {
+                round_limit = remaining - plan.reserve;
+                plan.context_limited = false;
+            }
+        }
         if (round_limit < 1) break;
-        round = calls + 1;
+        ++round;
         json_object_object_add(options, "num_predict", json_object_new_int(round_limit));
         reason = "model_exchange";
         int before = remaining;
         int64_t round_start = em_now();
         em_outcome exchange;
         response = infer(request, &turn, deadline, &exchange);
+        /* Correction text is server-owned and applies only to that one inference.
+           Never retain the rejected call or its arguments in the message history. */
+        if (correction_system) {
+            json_object *system = json_object_array_get_idx(messages, 0);
+            json_object_object_add(system, "content", correction_system);
+            correction_system = NULL;
+        }
         int used = integer(field(response, "eval_count"), 1, round_limit);
         bool charged = agent_budget_charge(&remaining, round_limit, used);
         bool completed = charged && equals(field(response, "done_reason"), "stop");
@@ -817,8 +847,60 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         evaluated += used;
         json_object *entry = NULL, *args = NULL;
         char alias[24];
-        int proposal = proposal_checked(response, selected, &entry, &args, alias, &reason);
-        if (proposal < 0) break;
+        int proposal = proposal_checked(response, selected, &entry, &args, alias, &reason, &argument_failure);
+        if (proposal < 0) {
+            if (argument_failure) {
+                log_warn("M3 proposal arguments rejected: correlation=%s alias=%s category=%s correction_used=%d",
+                    correlation, alias, argument_failure, correction_used);
+                json_object *bad_call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
+                const char *bad_id = string(field(bad_call, "id"));
+                if (bad_id && (model_id_used(messages, bad_id) || equals(search_call_id, bad_id))) {
+                    reason = "proposal_duplicate_id";
+                    break;
+                }
+                /* One correction per turn, only for a recognized advertised capability,
+                   with positive credit for both correction and final answer. */
+                if (!correction_used && calls < AGENT_TOOL_MAX_CALLS &&
+                    remaining > FOLLOWUP_RESERVE && has(request, "tools")) {
+                    json_object *system = json_object_array_get_idx(messages, 0);
+                    const char *prior = string(field(system, "content"));
+                    const char *instruction =
+                        "\nYour previous proposal for %s was rejected (%s); it did not execute. "
+                        "Submit exactly one corrected call to that same capability using its advertised schema. "
+                        "Use only the original task and available data. Include all required fields, no extra fields, "
+                        "correct types and valid values. For a parameterless capability use {}. Do not answer yet.";
+                    if (!prior || !equals(field(system, "role"), "system")) break;
+                    size_t size = strlen(prior) + strlen(instruction) + strlen(alias) + strlen(argument_failure) + 1;
+                    char *joined = malloc(size);
+                    if (!joined) break;
+                    int prefix = snprintf(joined, size, "%s", prior);
+                    snprintf(joined + prefix, size - (size_t)prefix, instruction, alias, argument_failure);
+                    json_object *updated = json_object_new_string(joined);
+                    free(joined);
+                    if (!updated) break;
+                    correction_system = json_object_get(field(system, "content"));
+                    json_object_object_add(system, "content", updated);
+                    if (round_budget(request, ctx, remaining) <= FOLLOWUP_RESERVE) {
+                        reason = "proposal_correction_context_budget";
+                        break;
+                    }
+                    snprintf(correction_alias, sizeof(correction_alias), "%s", alias);
+                    correction_used = correcting = true;
+                    log_info("M3 proposal correction scheduled: correlation=%s alias=%s remaining_output=%d",
+                        correlation, alias, remaining);
+                    json_object_put(response);
+                    response = NULL;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (correcting) {
+            reason = "proposal_correction_expected";
+            if (!proposal || strcmp(alias, correction_alias)) break;
+            correcting = false;
+            log_info("M3 proposal correction accepted: correlation=%s alias=%s", correlation, alias);
+        }
         if (!proposal) {
             const char *content = string(field(field(response, "message"), "content"));
             reason = "model_empty_answer";
@@ -903,6 +985,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             response = NULL;
             reason = "knowledge_result_context_budget";
             if (round_budget(request, ctx, FOLLOWUP_RESERVE) < FOLLOWUP_RESERVE) break;
+            ++calls;
             continue;
         }
         append_call(messages, alias, args, model_id);
@@ -943,6 +1026,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         response = NULL;
         reason = "tool_completed_event";
         if (!sent) break;
+        ++calls;
     }
 stop:
     atomic_store(&turn.finished, true);
@@ -952,11 +1036,12 @@ cleanup:
         if (atomic_load(&turn.cancelled)) em_terminal_hint(EM_CANCELLED);
         else if (ptr_mono_ms() >= deadline) em_terminal_hint(EM_TIMEOUT);
         const char *serialized = request ? json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN) : NULL;
-        log_warn("M3 tool turn failed: stage=%s correlation=%s round=%d dispatched=%d context=%d remaining_output=%d request_bytes=%zu prefix_failure=%s",
+        log_warn("M3 tool turn failed: stage=%s correlation=%s round=%d dispatched=%d context=%d remaining_output=%d request_bytes=%zu prefix_failure=%s argument_failure=%s correction_used=%d",
             reason, correlation[0] ? correlation : "-", round, dispatched, ctx, remaining,
-            serialized ? strlen(serialized) : 0, prefix_failure);
+            serialized ? strlen(serialized) : 0, prefix_failure, argument_failure ? argument_failure : "-", correction_used);
     }
     json_object_put(response);
+    json_object_put(correction_system);
     json_object_put(request);
     json_object_put(selected);
     json_object_put(catalog);
