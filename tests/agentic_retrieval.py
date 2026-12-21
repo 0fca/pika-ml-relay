@@ -31,10 +31,18 @@ with tempfile.TemporaryDirectory() as directory:
             assert self.headers["Authorization"] == "Bearer ng1.opaque"
             if self.server.scenario == "denied":
                 return send(self, {}, 403)
-            evidence = [] if self.server.scenario == "empty" else [
-                {"source": "fixture", "title": "Synthetic note", "text": "Demo login test333.",
+            scenario = self.server.scenario
+            evidence = [] if scenario in ("empty", "partial_empty") else [
+                {"source": "fixture", "title": "Synthetic note",
+                 "text": "Unrelated cloud infrastructure." if scenario == "partial_irrelevant" else "Demo login test333.",
                  "noteId": "00000000-0000-0000-0000-000000000002"}]
-            return send(self, {"evidence": evidence, "retrievalComplete": True})
+            if scenario == "omitted":
+                # Provider coverage is complete, but this extra passage exceeds
+                # PMR's evidence cap. The retained S1 must still reach the model.
+                evidence.append({"source": "oversize", "title": "Oversize passage",
+                                 "text": "x" * 4500})
+            complete = scenario not in ("partial", "partial_empty", "partial_irrelevant")
+            return send(self, {"evidence": evidence, "retrievalComplete": "false" if scenario == "invalid_flag" else complete})
 
     class Model(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -62,9 +70,23 @@ with tempfile.TemporaryDirectory() as directory:
             else:
                 assert provider.calls == 1
                 result = json.loads(q["messages"][-1]["content"])
-                assert result["retrievalComplete"] is True
-                assert bool(result["evidence"]) == (self.server.scenario != "empty")
+                scenario = self.server.scenario
+                assert q["messages"][-1]["role"] == "tool"
+                assert set(result) == {"evidence", "searchCoverage"}, result
+                partial = scenario in ("partial", "partial_empty", "partial_irrelevant", "omitted")
+                expected_coverage = (
+                    "The returned passages may answer the question. Other sources or passages may not have been checked or included."
+                    if partial else "Search covered the requested scope.")
+                assert result["searchCoverage"] == expected_coverage, result
+                assert bool(result["evidence"]) == (scenario not in ("empty", "partial_empty"))
+                if result["evidence"]:
+                    assert len(result["evidence"]) == 1
+                    assert result["evidence"][0]["source"] == "S1"
+                    assert result["evidence"][0]["text"] == (
+                        "Unrelated cloud infrastructure." if scenario == "partial_irrelevant" else "Demo login test333.")
+                assert "retrievalComplete" not in result
                 assert not q["tools"]
+                # This is a wire-contract test, not model quality evaluation.
                 message = {"role": "assistant", "content": "Verified answer"}
             send(self, {"message": message, "done": True, "done_reason": "stop", "eval_count": 8})
 
@@ -77,7 +99,9 @@ with tempfile.TemporaryDirectory() as directory:
         for t in threads: t.start()
         try:
             for scenario, expected, calls in (("direct", True, 0), ("search", True, 1),
-                    ("empty", True, 1), ("denied", False, 1), ("arguments", False, 0), ("repeat", False, 1),
+                    ("empty", True, 1), ("partial", True, 1), ("partial_empty", True, 1),
+                    ("partial_irrelevant", True, 1), ("omitted", True, 1),
+                    ("denied", False, 1), ("invalid_flag", False, 1), ("arguments", False, 0), ("repeat", False, 1),
                     ("history_first", True, 1), ("history", True, 0), ("adaptive", True, 0), ("history_search", True, 1),
                     ("too_large", False, 0)):
                 provider.scenario = model.scenario = scenario
@@ -96,7 +120,19 @@ with tempfile.TemporaryDirectory() as directory:
                 assert ('"done":true' in run.stdout) == expected, (scenario, run.stdout)
                 if expected:
                     assert run.stdout.count("knowledge-sources ") == 1, run.stdout
-                    assert ('"retrievalAttempted":false' in run.stdout) == (scenario in ("direct", "history", "adaptive"))
+                    metadata = json.loads(next(line.removeprefix("knowledge-sources ")
+                                               for line in run.stdout.splitlines()
+                                               if line.startswith("knowledge-sources ")))
+                    skipped = scenario in ("direct", "history", "adaptive")
+                    partial = scenario in ("partial", "partial_empty", "partial_irrelevant", "omitted")
+                    assert metadata["retrievalAttempted"] is (not skipped), metadata
+                    assert metadata["retrievalComplete"] is (not (skipped or partial)), metadata
+                    assert "searchCoverage" not in metadata
+                    assert len(metadata["sources"]) == (0 if skipped or scenario in ("empty", "partial_empty") else 1)
+                    if not skipped:
+                        assert f"retrieval_complete={int(not partial)}" in run.stderr, run.stderr
+                if scenario == "invalid_flag":
+                    assert model.rounds == 1 and "knowledge-sources " not in run.stdout
                 if scenario in ("history", "adaptive", "history_search"):
                     assert "history_pairs_received=1 history_pairs_replayed=1" in run.stderr, run.stderr
                 if scenario == "adaptive":
