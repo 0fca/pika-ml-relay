@@ -77,6 +77,13 @@ int main(void)
         }
         if (getenv("PMR_TEST_DEFERRED_PTR"))
             json_object_object_add(root, "toolScope", json_object_get(json_object_object_get(request, "_ptrScope")));
+        if (getenv("PMR_TEST_DIRECT_HISTORY")) {
+            json_object_object_add(root, "question", json_object_new_string("Policz G we wskazanej wersji."));
+            json_object_object_add(root, "history", json_tokener_parse(
+                "[{\"role\":\"user\",\"content\":\"Znajdz wersje routera.\"},"
+                "{\"role\":\"assistant\",\"content\":\"SGF6-pl-03.04.17.17_20.04.21.1 [S1]\"}]"));
+            json_object_object_add(root, "executionMemory", json_object_new_array());
+        }
         if (getenv("PMR_TEST_MEMORY")) {
             json_object *history = json_object_new_array(), *memory = json_object_new_array();
             for (int i = 1; i <= 7; ++i) {

@@ -74,8 +74,10 @@ def main():
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path == "/evidence":
                     self.server.evidence_calls += 1
-                    assert json.loads(body)["question"] == "What is the login?"
+                    assert json.loads(body)["question"] == ("Policz G we wskazanej wersji." if getattr(self.server, "history_case", False) else "What is the login?")
                     assert self.headers["Authorization"] == "Bearer ng1.opaque"
+                    if getattr(self.server, "empty_search", False):
+                        return self.respond({"evidence": [], "retrievalComplete": False})
                     return self.respond({"evidence":[{"source":"fixture","title":"Synthetic note","text":"Demo login","noteId":"00000000-0000-0000-0000-000000000002"}],
                                          "retrievalComplete":True})
                 if self.path == "/internal/v2/publications":
@@ -97,7 +99,7 @@ def main():
                 response.update(status="ok", errorCode=None, retryable=False,
                                 result=dict(utf8Bytes=7, codePoints=3, lineCount=2))
                 if getattr(self.server, "memory_case", False):
-                    assert q["arguments"]["needle"] == "p"
+                    assert q["arguments"]["needle"] == ("G" if getattr(self.server, "history_case", False) else "p")
                     response["result"] = {"count": expected_text.count(q["arguments"]["needle"])}
                 if q["protocolVersion"] == 2:
                     response["digest"] = q["digest"]
@@ -237,6 +239,12 @@ def main():
                                     tool["arguments"] = past[-1]["arguments"] | {"needle": "p"}
                                 else:
                                     assert "previousExecutions" not in data and "prior-operand-sentinel" not in json.dumps(q)
+                            if scenario in ("required_first_history", "required_empty_history"):
+                                assert len(q["messages"]) == 4 and q["messages"][2]["content"] == "SGF6-pl-03.04.17.17_20.04.21.1 [S1]"
+                                data = json.loads(q["messages"][-1]["content"])
+                                assert data["question"] == "Policz G we wskazanej wersji."
+                                assert "previousExecutions" not in data
+                                tool["arguments"] = {"text": q["messages"][2]["content"].split(" ")[0], "needle":"G"}
                             if server.executions == 0:
                                 branches = q["format"]["anyOf"]
                                 names = [b["properties"]["capability"]["enum"][0] for b in branches]
@@ -246,20 +254,31 @@ def main():
                                     b["properties"]["arguments"]["additionalProperties"] is False for b in branches)
                                 assert "knowledge_search" not in names and "none" in names
                                 assert "Required execution planning policy" in q["messages"][0]["content"]
+                                retrieval_cases = ("required_combined", "required_after_search", "required_memory_search", "required_empty_history", "required_empty_decline")
                                 if n == 1:
-                                    assert ("knowledge_search_then_compute" in names) == (scenario != "required_ptr_only")
-                                if n > 1 and scenario in ("required_combined", "required_after_search"):
-                                    assert server.evidence_calls == 1 and "knowledge_search_then_compute" not in names
+                                    assert "knowledge_search_then_compute" not in names
+                                    assert "Direct computation stage" in q["messages"][0]["content"]
+                                if scenario != "required_ptr_only":
+                                    data = json.loads(q["messages"][-1]["content"])
+                                    assert "retrievalPending" not in data
+                                    assert "evidence" not in data or data["evidence"]
+                                if n == 2 and scenario in retrieval_cases + ("required_decline",):
+                                    assert "knowledge_search_then_compute" in names and server.evidence_calls == 0
+                                if n > 2 and scenario in retrieval_cases:
+                                    assert "knowledge_search_then_compute" not in names and server.evidence_calls == 1
                                 plan = {"capability": tool["name"], "arguments": tool["arguments"]}
                                 if (scenario in ("required_recover", "required_ptr_only") and n == 1) or scenario == "required_refuse":
                                     message = {"role": "assistant", "content": "manual-answer-sentinel"}
-                                elif scenario in ("required_combined", "required_after_search", "required_search_only", "required_memory_search") and n == 1:
-                                    plan = {"capability": "knowledge_search" if scenario == "required_search_only" else "knowledge_search_then_compute", "arguments": {}}
-                                    message = {"role": "assistant", "content": json.dumps(plan)}
-                                elif scenario == "required_after_search" and n in (2, 3):
-                                    message = {"role": "assistant", "content": "manual-answer-sentinel"}
-                                elif scenario == "required_decline":
-                                    message = {"role": "assistant", "content": '{"capability":"none","arguments":{}}'}
+                                elif scenario in retrieval_cases and n == 1:
+                                    message = {"role":"assistant", "content":'{"capability":"none","arguments":{}}'}
+                                elif scenario == "required_search_only" and n == 1:
+                                    message = {"role":"assistant", "content":'{"capability":"knowledge_search","arguments":{}}'}
+                                elif scenario in retrieval_cases and n == 2:
+                                    message = {"role":"assistant", "content":'{"capability":"knowledge_search_then_compute","arguments":{}}'}
+                                elif scenario == "required_after_search" and n in (3, 4):
+                                    message = {"role":"assistant", "content":"manual-answer-sentinel"}
+                                elif scenario in ("required_decline", "required_empty_decline"):
+                                    message = {"role":"assistant", "content":'{"capability":"none","arguments":{}}'}
                                 elif scenario == "required_native":
                                     message = {"role": "assistant", "content": "", "tool_calls": [{"function": tool}]}
                                 elif scenario == "required_duplicate":
@@ -275,8 +294,9 @@ def main():
                                 assert "format" not in q and "Required execution planning policy" not in q["messages"][0]["content"]
                                 assert q["messages"][-1]["role"] == "user"
                                 data = json.loads(q["messages"][-1]["content"])
-                                expected_result = {"count":1} if scenario in ("required_memory","required_memory_search") else {"utf8Bytes":7,"codePoints":3,"lineCount":2}
+                                expected_result = {"count":1} if scenario in ("required_memory","required_memory_search","required_first_history","required_empty_history") else {"utf8Bytes":7,"codePoints":3,"lineCount":2}
                                 assert data["toolResult"] == {"capability":"ptr_tool_1","result":expected_result}
+                                assert "retrievalPending" not in data and ("evidence" not in data or data["evidence"])
                                 assert all("tool_calls" not in m for m in q["messages"])
                                 if scenario == "required_combined":
                                     assert data["evidence"][0]["source"] == "S1"
@@ -463,11 +483,15 @@ def main():
                         ("required_native", False, 0), ("required_duplicate", False, 0), ("required_badargs", True, 1),
                         ("required_thinking", True, 1), ("required_final_native", False, 1), ("required_final_echo", False, 1),
                         ("required_memory", True, 1), ("required_memory_search", True, 1),
-                        ("required_memory_schema", True, 1), ("required_memory_stale", False, 0)):
+                        ("required_memory_schema", True, 1), ("required_memory_stale", False, 0),
+                        ("required_first_history", True, 1), ("required_empty_history", True, 1),
+                        ("required_empty_decline", False, 0)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
-                        server.memory_case = scenario in ("required_memory", "required_memory_search")
+                        server.history_case = scenario in ("required_first_history", "required_empty_history")
+                        server.memory_case = scenario in ("required_memory", "required_memory_search") or server.history_case
+                        server.empty_search = scenario in ("required_empty_history", "required_empty_decline")
                         server.evidence_calls = 0
                         server.bad = "wrong_result" if scenario == "required_failed_result" else scenario if scenario in ("wrong_result", "stale") else None
                         proc = subprocess.run([str(Path(sys.argv[2]).resolve())],
@@ -478,6 +502,7 @@ def main():
                                   "PMR_PROVIDER_CLIENT_CERT":str(p / "client.crt"),
                                   "PMR_PROVIDER_CLIENT_KEY":str(p / "client.key")} if scenario.startswith(("agentic_", "required_")) else {}) |
                                 ({"PMR_TEST_REQUIRED":"1"} if scenario.startswith("required_") else {}) |
+                                ({"PMR_TEST_DIRECT_HISTORY":"1"} if server.history_case else {}) |
                                 ({"PMR_TEST_MEMORY":"1"} if scenario.startswith("required_memory") else {}) |
                                 ({"PMR_TEST_MEMORY_SCHEMA":"1"} if scenario == "required_memory_schema" else {}) |
                                 ({"PMR_TEST_MEMORY_STALE":"1"} if scenario == "required_memory_stale" else {}) |
@@ -509,19 +534,20 @@ def main():
                                 assert ollama.rounds == 0 and "stage=request_validation" in proc.stderr
                                 print(scenario, "passed")
                                 continue
-                            assert server.evidence_calls == int(scenario in ("required_combined", "required_after_search", "required_memory_search"))
-                            if scenario.startswith("required_memory"):
+                            assert server.evidence_calls == int(scenario in ("required_combined", "required_after_search", "required_memory_search", "required_empty_history", "required_empty_decline"))
+                            if scenario.startswith("required_memory") or server.history_case:
                                 events = [json.loads(line.split(" ", 1)[1]) for line in proc.stdout.splitlines()
                                           if line.startswith("execution-receipt ")]
-                                expected_args = {"text":"SGF6-pl-03.04.17.17_20.04.21.1","needle":"p"} if server.memory_case else {"text":"Ł😀\n"}
+                                expected_args = {"text":"SGF6-pl-03.04.17.17_20.04.21.1","needle":"G" if server.history_case else "p"} if server.memory_case else {"text":"Ł😀\n"}
                                 assert len(events) == 1 and events[0]["arguments"] == expected_args
                                 assert "prior-operand-sentinel" not in proc.stdout + proc.stderr
-                            assert ollama.rounds == {"required_recover": 3, "required_refuse": 2, "required_combined": 3,
-                                "required_after_search": 3, "required_search_only": 1, "required_ptr_only": 3,
-                                "required_failed_result": 1, "required_decline": 1, "required_native": 1,
+                            assert ollama.rounds == {"required_recover": 3, "required_refuse": 2, "required_combined": 4,
+                                "required_after_search": 4, "required_search_only": 1, "required_ptr_only": 3,
+                                "required_failed_result": 1, "required_decline": 2, "required_native": 1,
                                 "required_duplicate": 2, "required_badargs": 3, "required_thinking": 2,
                                 "required_final_native": 2, "required_final_echo": 2, "required_memory": 2,
-                                "required_memory_search": 3, "required_memory_schema": 2}[scenario]
+                                "required_memory_search": 4, "required_memory_schema": 2,
+                                "required_first_history": 2, "required_empty_history": 4, "required_empty_decline": 3}[scenario]
                             if expected:
                                 assert '"status":"completed"' in proc.stdout and "Verified answer" in proc.stdout
                             elif scenario in ("required_final_native", "required_final_echo"):

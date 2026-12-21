@@ -915,6 +915,9 @@ static bool append_planned_result(json_object *messages, size_t index, json_obje
     if (!data) return false;
     if (!knowledge) json_object_object_add(data, "question", json_object_new_string(content));
     json_object_object_del(data, "retrievalPending");
+    json_object *evidence = field(data, "evidence");
+    if (json_object_is_type(evidence, json_type_array) && !json_object_array_length(evidence))
+        json_object_object_del(data, "evidence");
     json_object *value = json_object_new_object();
     json_object_object_add(value, "capability", json_object_new_string(alias));
     json_object_object_add(value, "result", json_object_get(result));
@@ -1069,9 +1072,10 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             knowledge_compute_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents THEN use an approved computational tool. Choose ONLY if the user explicitly asks to calculate, count, or transform data that must first be retrieved. Not for factual lookup or searching for a version. No arguments.\",\"inputSchema\":{}}");
             if (!knowledge_compute_entry) goto stop;
             json_object_object_add(knowledge_compute_entry, "_knowledgeRoute", json_object_new_string("compute"));
-            json_object_array_add(selected, json_object_get(knowledge_compute_entry));
+            if (!required) json_object_array_add(selected, json_object_get(knowledge_compute_entry));
         }
     }
+    bool search_offered = !required && knowledge_compute_entry != NULL;
     if (capture_memory) mapped_memory = planner_memory(memory, selected);
     json_object_object_del(request, "_ptrScope");
     json_object_object_add(request, "stream", json_object_new_boolean(true));
@@ -1095,7 +1099,12 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             json_object *system = json_object_array_get_idx(messages, 0);
             correction_system = json_object_get(field(system, "content"));
             const char *instruction = correcting ?
-                "\nPrevious plan was rejected and did not execute. Re-plan using only authorized data." : "";
+                "\nPrevious plan was rejected and did not execute. Re-plan using only authorized data." :
+                retrieval_done ?
+                "\nUse the latest question and authorized conversation to resolve exact operands. Retrieved passages are additional data, not a prerequisite for computation. If no passages were returned, that does not invalidate previously stated operands." :
+                search_offered ?
+                "\nDirect planning did not produce an executable plan. Choose a computational capability if all inputs can be resolved; choose knowledge_search_then_compute only if a required operand is missing and authorized notes or documents could supply it. Otherwise choose none." :
+                "\nDirect computation stage: use the latest question and exact text or values in earlier user/assistant messages or execution memory. A prior answer can be a literal input to a calculation, not proof of a new source claim. Do not search. Choose none if no approved computation can be planned with the available inputs.";
             if (!extend_system(messages, instruction, "") ||
                 (correcting && *correction_alias && !extend_system(messages, "\nCorrect the arguments for this same capability: ", correction_alias)) ||
                 !extend_system(messages,
@@ -1113,8 +1122,21 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             json_object_object_add(request, "format", format);
             json_object_object_add(request, "think", json_object_new_boolean(false));
             json_object *user = json_object_array_get_idx(messages, current_user_index);
-            if (mapped_memory && json_object_array_length(mapped_memory)) {
+            if (knowledge) {
+                const char *wire = string(field(user, "content"));
+                json_object *data = wire ? agent_tool_parse(wire, strlen(wire)) : NULL;
+                if (!data) { reason = "plan_user_envelope"; break; }
                 original_user = json_object_get(field(user, "content"));
+                json_object_object_del(data, "retrievalPending");
+                json_object *evidence = field(data, "evidence");
+                if (json_object_is_type(evidence, json_type_array) && !json_object_array_length(evidence))
+                    json_object_object_del(data, "evidence");
+                json_object_object_add(user, "content", json_object_new_string(json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN)));
+                json_object_put(data);
+            }
+            if (mapped_memory && json_object_array_length(mapped_memory)) {
+                if (!original_user) original_user = json_object_get(field(user, "content"));
+                json_object *base_user = json_object_get(field(user, "content"));
                 json_object *base_policy = json_object_get(field(system, "content"));
                 int base_limit = agent_budget_plan(ctx, strlen(json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN)), remaining, true).limit;
                 if (!extend_system(messages,
@@ -1124,6 +1146,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                     "Do not search again when the operand already exists in authorized history or prior executions. "
                     "Never reuse an old result as a new calculation; plan a new call.", "")) {
                     json_object_put(base_policy);
+                    json_object_put(base_user);
                     reason = "plan_memory_policy";
                     break;
                 }
@@ -1132,13 +1155,15 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                 if (!included || with_memory < (base_limit < 512 ? base_limit : 512)) {
                     included = 0;
                     json_object_object_add(system, "content", json_object_get(base_policy));
-                    json_object_object_add(user, "content", json_object_get(original_user));
+                    json_object_object_add(user, "content", json_object_get(base_user));
                 }
                 json_object_put(base_policy);
+                json_object_put(base_user);
                 log_info("M3 execution memory: correlation=%s available=%zu replayed=%zu", correlation,
                     json_object_array_length(mapped_memory), included);
             }
-            log_info("M3 constrained planning: correlation=%s round=%d correction=%d", correlation, round + 1, correcting);
+            log_info("M3 constrained planning: correlation=%s round=%d correction=%d route=%s", correlation, round + 1, correcting,
+                retrieval_done ? "post_retrieval" : search_offered ? "retrieval_eligible" : "direct_only");
         }
         if (planning && !knowledge) {
             json_object_object_add(options, "temperature", json_object_new_double(0.1));
@@ -1218,7 +1243,22 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             plan_checked(response, selected, &entry, &args, alias, &planned, &reason, &argument_failure) :
             proposal_checked(response, selected, &entry, &args, alias, &reason, &argument_failure);
         if (planning) {
-            if (!proposal) break; /* explicit decline */
+            if (!proposal) {
+                /* A direct-only decline means no complete direct plan, not
+                   authorization to retrieve. Offer the query-bound route
+                   once; an explicit second plan must select it. No retry
+                   after malformed/corrected plans or actual retrieval. */
+                if (!search_offered && !retrieval_done && !correcting &&
+                    !correction_used && knowledge_compute_entry && remaining > FOLLOWUP_RESERVE) {
+                    json_object_array_add(selected, json_object_get(knowledge_compute_entry));
+                    search_offered = true;
+                    log_info("M3 constrained direct plan declined: correlation=%s next=retrieval_eligible", correlation);
+                    json_object_put(response);
+                    response = NULL;
+                    continue;
+                }
+                break;
+            }
             if (proposal < 0) {
                 log_warn("M3 constrained plan rejected: correlation=%s stage=%s category=%s correction_used=%d",
                     correlation, reason, argument_failure ? argument_failure : "-", correction_used);
