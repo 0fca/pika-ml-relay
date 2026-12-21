@@ -852,6 +852,13 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         json_object_object_add(options, "num_predict", json_object_new_int(remaining));
         /* No fourth capability is advertised. A fourth proposal is still rejected. */
         if (calls == AGENT_TOOL_MAX_CALLS) json_object_object_del(request, "tools");
+        if (knowledge) {
+            bool selecting = field(request, "tools") != NULL;
+            execution_workspace_sampling(knowledge, options, selecting);
+            log_info("M3 workspace inference policy: correlation=%s round=%d phase=%s sampling=%s", correlation,
+                round + 1, calls == 0 ? "selection" : model_phase == EM_POST_RETRIEVAL ? "post_retrieval" : "post_tool",
+                selecting ? "capability" : "response_profile");
+        }
         reason = calls == 0 ? "initial_context_budget" : "followup_context_budget";
         agent_budget plan = agent_budget_plan(ctx, strlen(json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN)), remaining, calls == 0);
         int round_limit = plan.limit;
@@ -1020,7 +1027,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         const char *model_id = string(field(call, "id"));
         reason = "proposal_duplicate_id";
         if (model_id_used(messages, model_id) || (model_id && equals(search_call_id, model_id))) break;
-        if (calls == 0) {
+        if (calls == 0 && !knowledge) {
             /* Modify only the server-owned system message, not native call/result roles. */
             json_object *system = json_object_array_get_idx(messages, 0);
             const char *prior = string(field(system, "content"));
@@ -1104,6 +1111,12 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         em_dispatch_success();
         model_phase = EM_POST_TOOL;
         append_result(messages, alias, result, model_id);
+        if (knowledge) {
+            bool tools_available = calls + 1 < AGENT_TOOL_MAX_CALLS && field(request, "tools") != NULL;
+            json_object *system = execution_workspace_result_system(knowledge, retrieval_done, tools_available);
+            if (!system) { json_object_put(result); reason = "tool_result_policy"; break; }
+            json_object_array_put_idx(messages, 0, system);
+        }
         bool sent = tool_event(&turn, entry, dispatched, "completed", result);
         json_object_put(result);
         json_object_put(response);

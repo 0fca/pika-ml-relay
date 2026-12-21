@@ -54,6 +54,13 @@ with tempfile.TemporaryDirectory() as directory:
             assert len(wire) + 512 + q["options"]["num_predict"] <= 8192
             if self.server.rounds == 1:
                 assert provider.calls == 0
+                policy = q["messages"][0]["content"]
+                assert "Capability selection policy" in policy
+                assert "Search has not happened yet" in policy
+                assert "Grounded answer policy" not in policy
+                assert "If passages cannot answer" not in policy
+                assert "Prefer a short paragraph" not in policy
+                assert q["options"]["temperature"] == 0.1 and "repeat_penalty" not in q["options"]
                 assert len(q["tools"]) == 1
                 tool = q["tools"][0]["function"]
                 assert "Search the authorized" in tool["description"]
@@ -78,7 +85,7 @@ with tempfile.TemporaryDirectory() as directory:
                     assert "printed a function schema" in q["messages"][0]["content"]
                     assert "fabricated-search-sentinel" not in json.dumps(q)
                 message = {"role": "assistant", "content": "", "tool_calls": [
-                    {"function": {"name": name, "arguments": args}}]}
+                    {"id": "call_fixture", "function": {"index": 0, "name": name, "arguments": args}}]}
             else:
                 assert provider.calls == 1
                 result = json.loads(q["messages"][-1]["content"])
@@ -100,6 +107,8 @@ with tempfile.TemporaryDirectory() as directory:
                     assert result["evidence"][0]["source"] == "S1"
                     assert result["evidence"][0]["text"] == (
                         "Unrelated cloud infrastructure." if scenario == "partial_irrelevant" else "Demo login test333.")
+                assert q["options"]["temperature"] == (0.1 if scenario == "concise" else 0.2)
+                assert q["options"]["repeat_penalty"] == (1.15 if scenario == "concise" else 1.1)
                 if scenario in ("search", "empty"):
                     self.server.control_wires[scenario] = q
                 elif scenario in ("partial", "partial_empty", "omitted"):
@@ -142,7 +151,7 @@ with tempfile.TemporaryDirectory() as directory:
                     ("concise", True, 1)):
                 provider.scenario = model.scenario = scenario
                 provider.calls = model.rounds = 0
-                history_prompt = {"history_first": "1561", "history": "1561", "adaptive": "3600", "history_search": "2050",
+                history_prompt = {"history_first": "1561", "history": "1561", "adaptive": "4300", "history_search": "2050",
                                   "too_large": "7000"}.get(scenario)
                 run = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=15, env={**os.environ,
                     **({"PMR_TEST_HISTORY_PROMPT": history_prompt} if history_prompt else {}),

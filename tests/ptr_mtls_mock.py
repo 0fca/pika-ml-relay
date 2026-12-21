@@ -219,13 +219,24 @@ def main():
                                         "agentic_repair_after_search": [4, 1, 1]}[self.server.scenario]
                             if self.server.rounds == 1:
                                 assert server.evidence_calls == 0
+                                assert "Capability selection policy" in q["messages"][0]["content"]
+                                assert "Grounded answer policy" not in q["messages"][0]["content"]
                                 ptr_names = ["ptr_tool_1"] if self.server.scenario == "agentic_single_ptr_search" else ["ptr_tool_1", "ptr_tool_2"]
                                 assert [t["function"]["name"] for t in q["tools"]] == ptr_names + ["knowledge_search", "knowledge_search_then_compute"]
                                 assert all(t["function"]["parameters"]["properties"] == {} for t in q["tools"][-2:])
                             prior = sequence[:self.server.rounds - 1]
                             search_done = 3 in prior or 4 in prior
+                            if "tools" in q:
+                                assert q["options"]["temperature"] == 0.1 and "repeat_penalty" not in q["options"]
+                            else:
+                                assert q["options"]["temperature"] == 0.2 and q["options"]["repeat_penalty"] == 1.1
+                            if server.executions > 0 and not (search_done and prior[-1] in (3, 4)):
+                                assert "Tool result answer policy" in q["messages"][0]["content"]
                             if search_done:
-                                assert "Grounded answer policy" in q["messages"][0]["content"]
+                                if prior[-1] in (3, 4):
+                                    assert ("Computation selection policy" if 4 in prior else "Grounded answer policy") in q["messages"][0]["content"]
+                                elif server.executions > 0:
+                                    assert "Tool result answer policy" in q["messages"][0]["content"]
                                 data = json.loads(q["messages"][1]["content"])
                                 assert set(data) == {"question", "evidence"} and data["question"] == "What is the login?"
                                 assert data["evidence"] and data["evidence"][0]["source"] == "S1"
