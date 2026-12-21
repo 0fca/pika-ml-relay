@@ -118,10 +118,19 @@ int main(void)
         }
         if (getenv("PMR_TEST_REQUIRED_NO_WORKSPACE"))
             json_object_object_del(root, "workspaceHistory");
+        const char *fresh = getenv("PMR_TEST_FRESH");
+        if (fresh) {
+            json_object_object_add(root, "retrievalMode", json_object_new_string("required"));
+            if (!strcmp(fresh, "no_sources")) json_object_object_add(root, "knowledgeSources", json_object_new_array());
+            if (!strcmp(fresh, "no_workspace")) json_object_object_del(root, "workspaceHistory");
+        }
         const char *wire = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
         char *prepared = execution_prepare(wire, strlen(wire), NULL, &left, &structured, &sources, &tools);
         json_object_put(root);
-        if (prepared && tools && !structured)
+        if (fresh && prepared && !tools && !structured) {
+            printf("prepared %s\n", prepared);
+            ok = true;
+        } else if (prepared && tools && !structured)
             ok = agent_tools_run(prepared, NULL, 10000, &failure_code);
         free(prepared);
     } else ok = agent_tools_run(json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN), NULL,

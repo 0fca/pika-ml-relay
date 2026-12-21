@@ -312,8 +312,11 @@ static bool validate(json_object *root)
     if (json_object_object_get_ex(root, "executionMemory", &memory) &&
         (!flag(workspace_history, true) || !agent_tool_memory_valid(memory, tool_scope))) return false;
     if (retrieval_mode && (!str(retrieval_mode, 1, 32) ||
-        strcmp(str(retrieval_mode, 1, 32), "onDemand") ||
+        (strcmp(str(retrieval_mode, 1, 32), "onDemand") && strcmp(str(retrieval_mode, 1, 32), "required")) ||
         !flag(workspace_history, true) || !json_object_is_type(field(root, "think"), json_type_boolean) || !json_object_array_length(sources))) return false;
+    if (retrieval_mode && !strcmp(str(retrieval_mode, 1, 32), "required") &&
+        (json_object_array_length(history) || field(root, "conversationContext") || tool_scope ||
+         memory || flag(required, true) || !flag(field(root, "think"), false))) return false;
     if (workspace_history && !json_object_is_type(workspace_history, json_type_boolean)) return false;
     if (json_object_array_length(history) && json_object_array_length(sources) &&
         !flag(workspace_history, true)) return false;
@@ -743,7 +746,9 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     int ctx = 0, predict = 0;
     if (!root || !validate(root)) goto cleanup;
     json_object *limits = field(root, "limits"), *sources = field(root, "knowledgeSources"), *history = field(root, "history");
-    bool deferred = field(root, "retrievalMode") != NULL;
+    const char *mode = str(field(root, "retrievalMode"), 1, 32);
+    bool fresh = mode && !strcmp(mode, "required");
+    bool deferred = mode && !strcmp(mode, "onDemand");
     bool post_retrieval = outer_deadline > 0;
     bool on_demand = deferred || post_retrieval;
     size_t count = json_object_array_length(sources);
@@ -765,7 +770,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     /* The configured tool-turn limit is shared by all reasoning and answer rounds. */
     if (!*tool_mode) predict = effective_output_limit(profile, predict);
     bool replay = flag(field(root, "workspaceHistory"), true) && json_object_array_length(history) > 0;
-    *structured = !on_demand && !*tool_mode && count > 0 && !replay && !strcmp(profile->id, "concise");
+    *structured = !fresh && !on_demand && !*tool_mode && count > 0 && !replay && !strcmp(profile->id, "concise");
     *source_count = 0;
     /* Reserve the largest possible generated schema before selecting evidence. */
     size_t schema_bytes = 0;
@@ -783,7 +788,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     if (ctx - initial_output < TEMPLATE_RESERVE ||
         (size_t)(ctx - initial_output - TEMPLATE_RESERVE) < schema_bytes) goto cleanup;
     budget = (size_t)(ctx - initial_output - TEMPLATE_RESERVE) - schema_bytes;
-    if (post_retrieval) system = execution_grounded_system(root, *tool_mode);
+    if (post_retrieval || fresh) system = execution_grounded_system(root, *tool_mode);
     else if (deferred) system = workspace_selection_system(root, has_ptr_scope);
     else {
         const char *grounding = count && *tool_mode ?
@@ -857,7 +862,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     json_object_object_add(data, "evidence", json_object_get(evidence));
     /* On-demand search coverage is application metadata, not model input. */
     if (deferred) json_object_object_add(data, "retrievalPending", json_object_new_boolean(true));
-    else if (!post_retrieval) json_object_object_add(data, "retrievalComplete", json_object_new_boolean(false));
+    else if (!post_retrieval && !fresh) json_object_object_add(data, "retrievalComplete", json_object_new_boolean(false));
     /* Account for JSON escaping and message wrappers, not merely raw text bytes. */
     json_object *baseline_user = message("user", count ? json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN) : question);
     fixed = encoded_bytes(system) + encoded_bytes(baseline_user) + 128;
@@ -959,7 +964,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
         json_object_array_add(citations, cite);
     }
     if (omitted) complete = false;
-    if (!post_retrieval && !deferred)
+    if (!post_retrieval && !deferred && !fresh)
         json_object_object_add(data, "retrievalComplete", json_object_new_boolean(complete));
     json_object *user = message("user", count ? json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN) : question);
     fixed = encoded_bytes(system) + encoded_bytes(user) + 128;
@@ -1013,7 +1018,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     json_object *metadata = json_object_new_object();
     json_object_object_add(metadata, "sources", json_object_get(citations));
     json_object_object_add(metadata, "retrievalComplete", json_object_new_boolean(complete));
-    if (outer_deadline > 0) json_object_object_add(metadata, "retrievalAttempted", json_object_new_boolean(true));
+    if (outer_deadline > 0 || fresh) json_object_object_add(metadata, "retrievalAttempted", json_object_new_boolean(true));
     const char *metadata_text = json_object_to_json_string_ext(metadata, JSON_C_TO_STRING_PLAIN);
     int sent = http_sse_write(sse, .event = {.data = "knowledge-sources", .len = 17},
         .data = {.data = (char *)metadata_text, .len = strlen(metadata_text)});
@@ -1025,6 +1030,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
         *source_count ? EM_OK : EM_EMPTY, *source_count ? encoded_bytes(evidence) : 0);
     log_info("Execution V1 policy: profile=%s structured=%d num_ctx=%d num_predict=%d temperature=%.2f repeat_penalty=%.2f sources=%zu retrieval_complete=%d context_questions=%zu history_pairs=%zu",
         profile->id, *structured, ctx, predict, *structured ? 0.0 : profile->temperature, profile->repeat_penalty, *source_count, complete, context_count, (json_object_array_length(history) - first) / 2);
+    if (fresh) log_info("Execution V1 required retrieval: sources=%zu retrieval_complete=%d history_pairs_replayed=0", *source_count, complete);
     *remaining_ms = (long)remaining;
 cleanup:
     if (!prepared)

@@ -213,6 +213,44 @@ with tempfile.TemporaryDirectory() as directory:
                     assert "M3 textual tool output rejected" in run.stderr
                     assert "fabricated-search-sentinel" not in run.stdout + run.stderr
                 print(scenario, "passed")
+            # Required retrieval enters the same eager provider path used by
+            # production execution_prepare, never a model-selected tool loop.
+            for scenario, extra, expected, calls in (
+                ("search", {}, True, 1), ("partial", {}, True, 1),
+                ("empty", {}, True, 1), ("partial_empty", {}, True, 1),
+                ("denied", {}, False, 1), ("invalid_flag", {}, False, 1),
+                ("search", {"PMR_TEST_FRESH": "no_sources"}, False, 0),
+                ("search", {"PMR_TEST_FRESH": "no_workspace"}, False, 0),
+                ("search", {"PMR_TEST_HISTORY_PROMPT": "10"}, False, 0),
+                ("search", {"PMR_TEST_DEFERRED_PTR": "1"}, False, 0),
+                ("search", {"PMR_TEST_DEFERRED_PTR": "1", "PMR_TEST_REQUIRED": "1"}, False, 0),
+                ("search", {"PMR_TEST_DEFERRED_PTR": "1", "PMR_TEST_DIRECT_HISTORY": "1"}, False, 0),
+                ("search", {"PMR_TEST_THINKING": "1"}, False, 0),
+                ("search", {"PMR_TEST_PROFILE": "concise"}, True, 1)):
+                provider.scenario = model.scenario = scenario
+                provider.calls = model.rounds = 0
+                run = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=15, env={**os.environ,
+                    "PMR_TEST_DEFERRED": "1", "PMR_TEST_FRESH": "1", "PMR_PTR_ENABLED": "false",
+                    "PMR_PROVIDER_NOTE_URL": f"https://localhost:{provider.server_port}/evidence",
+                    "PMR_PROVIDER_CA_FILE": str(p / "cert.pem"), **extra})
+                assert (run.returncode == 0) == expected, (scenario, extra, run.stdout, run.stderr)
+                assert provider.calls == calls and model.rounds == 0
+                assert run.stdout.count("knowledge-sources ") == int(expected)
+                if expected:
+                    metadata = json.loads(next(line.removeprefix("knowledge-sources ") for line in run.stdout.splitlines() if line.startswith("knowledge-sources ")))
+                    prepared = json.loads(next(line.removeprefix("prepared ") for line in run.stdout.splitlines() if line.startswith("prepared ")))
+                    assert metadata["retrievalAttempted"] is True
+                    assert metadata["retrievalComplete"] is (not scenario.startswith("partial"))
+                    assert [m["role"] for m in prepared["messages"]] == ["system", "user"]
+                    assert "Grounded answer policy" in prepared["messages"][0]["content"]
+                    assert not {"tools", "format", "_knowledgeRequest", "_ptrScope", "_executionMemory"} & set(prepared)
+                    assert prepared["think"] is False
+                    data = json.loads(prepared["messages"][1]["content"])
+                    assert set(data) == {"question", "evidence"}
+                    assert data["question"] == "What is the login?"
+                    assert bool(data["evidence"]) == (scenario not in ("empty", "partial_empty"))
+                    assert "ng1.opaque" not in json.dumps(prepared)
+                print("required retrieval", scenario, extra, "passed")
         finally:
             provider.shutdown()
             model.shutdown()
