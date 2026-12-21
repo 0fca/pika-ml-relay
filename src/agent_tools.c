@@ -705,7 +705,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     bool ok = false;
     const char *reason = "invalid_prepared_request";
     int round = 0, dispatched = 0;
-    json_object *knowledge = NULL, *knowledge_entry = NULL, *search_call_id = NULL;
+    json_object *knowledge = NULL, *knowledge_entry = NULL, *knowledge_compute_entry = NULL, *search_call_id = NULL;
     const char *prefix_failure = "-";
     size_t current_user_index = 0;
     bool retrieval_done = false;
@@ -754,9 +754,14 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         if (!(selected = select_caps(scope, catalog))) goto stop;
     } else selected = json_object_new_array();
     if (knowledge) {
-        knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents for the current contextual question. Call when explicitly asked to search or when source facts are missing. No arguments.\",\"inputSchema\":{}}");
+        knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents and answer the factual question directly. Use for looking up information, values, names or versions, even if the answer contains numbers. No computation after search. No arguments.\",\"inputSchema\":{}}");
         if (!knowledge_entry) goto stop;
         json_object_array_add(selected, json_object_get(knowledge_entry));
+        if (has_ptr) {
+            knowledge_compute_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents THEN use an approved computational tool. Choose ONLY if the user explicitly asks to calculate, count, or transform data that must first be retrieved. Not for factual lookup or searching for a version. No arguments.\",\"inputSchema\":{}}");
+            if (!knowledge_compute_entry) goto stop;
+            json_object_array_add(selected, json_object_get(knowledge_compute_entry));
+        }
     }
     json_object_object_del(request, "_ptrScope");
     json_object_object_add(request, "stream", json_object_new_boolean(true));
@@ -863,7 +868,8 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                 free(joined);
             }
         }
-        if (entry == knowledge_entry) {
+        if (entry == knowledge_entry || entry == knowledge_compute_entry) {
+            bool compute_after_search = entry == knowledge_compute_entry;
             reason = "knowledge_retrieval";
             if (retrieval_done || round_budget(request, ctx, FOLLOWUP_RESERVE) < FOLLOWUP_RESERVE) break;
             long left = (long)(deadline - ptr_mono_ms());
@@ -875,17 +881,23 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             retrieval_done = true;
             model_phase = EM_POST_RETRIEVAL;
             search_call_id = json_object_get(field(call, "id"));
-            /* The internal capability is last; remove it after its single use.
-               Existing PTR aliases/pins are unchanged. */
-            json_object_array_del_idx(selected, json_object_array_length(selected)-1, 1);
-            bool tools_available = json_object_array_length(selected) > 0 && calls + 1 < AGENT_TOOL_MAX_CALLS;
+            /* Both routes share one query-bound search and one call charge.
+               Remove both search aliases. Factual lookup closes all tools;
+               only explicit search-then-compute preserves the pinned PTR set. */
+            size_t search_routes = knowledge_compute_entry ? 2 : 1;
+            json_object_array_del_idx(selected, json_object_array_length(selected)-search_routes, search_routes);
+            bool tools_available = compute_after_search && json_object_array_length(selected) > 0 &&
+                calls + 1 < AGENT_TOOL_MAX_CALLS;
+            if (!tools_available)
+                json_object_array_del_idx(selected, 0, json_object_array_length(selected));
             if (tools_available) json_object_object_add(request, "tools", schemas(selected));
             else json_object_object_del(request, "tools");
             reason = "grounded_request";
             bool grounded = ground_request(messages, current_user_index, knowledge, evidence, tools_available);
             json_object_put(evidence);
             if (!grounded) break;
-            log_info("M3 grounded answer preparation: correlation=%s remaining_tools=%zu", correlation,
+            log_info("M3 grounded answer preparation: correlation=%s route=%s remaining_tools=%zu", correlation,
+                compute_after_search ? "search_then_compute" : "search_only",
                 tools_available ? json_object_array_length(selected) : 0);
             json_object_put(response);
             response = NULL;
@@ -949,6 +961,7 @@ cleanup:
     json_object_put(selected);
     json_object_put(catalog);
     json_object_put(knowledge_entry);
+    json_object_put(knowledge_compute_entry);
     json_object_put(search_call_id);
     json_object_put(knowledge);
     return ok;
