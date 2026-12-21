@@ -282,7 +282,7 @@ static const char *retrieval_question(json_object *root)
 }
 static bool validate(json_object *root)
 {
-    if (!SHAPE(root, "version", "model", "systemPrompt", "question", "history", "knowledgeSources", "limits", "think", "responseProfile", "conversationContext", "toolScope", "workspaceHistory", "retrievalMode", "requireToolExecution") || !select_response_profile(root)) return false;
+    if (!SHAPE(root, "version", "model", "systemPrompt", "question", "history", "knowledgeSources", "limits", "think", "responseProfile", "conversationContext", "toolScope", "workspaceHistory", "retrievalMode", "requireToolExecution", "executionMemory") || !select_response_profile(root)) return false;
     json_object *tool_scope = NULL;
     if (json_object_object_get_ex(root, "toolScope", &tool_scope) &&
         !agent_tool_scope_valid(tool_scope)) return false;
@@ -308,6 +308,9 @@ static bool validate(json_object *root)
     if (json_object_object_get_ex(root, "requireToolExecution", &required) &&
         (!json_object_is_type(required, json_type_boolean) ||
          (flag(required, true) && (!flag(workspace_history, true) || !agent_tool_scope_valid(tool_scope))))) return false;
+    json_object *memory = NULL;
+    if (json_object_object_get_ex(root, "executionMemory", &memory) &&
+        (!flag(workspace_history, true) || !agent_tool_memory_valid(memory, tool_scope))) return false;
     if (retrieval_mode && (!str(retrieval_mode, 1, 32) ||
         strcmp(str(retrieval_mode, 1, 32), "onDemand") ||
         !flag(workspace_history, true) || !json_object_is_type(field(root, "think"), json_type_boolean) || !json_object_array_length(sources))) return false;
@@ -982,6 +985,8 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     if (*structured) json_object_object_add(out, "format", concise_schema(json_object_array_length(citations)));
     if (agent_tool_scope_valid(field(root, "toolScope")))
         json_object_object_add(out, "_ptrScope", json_object_get(field(root, "toolScope")));
+    if (field(root, "executionMemory"))
+        json_object_object_add(out, "_executionMemory", json_object_get(field(root, "executionMemory")));
     if (deferred) json_object_object_add(out, "_knowledgeRequest", json_object_get(root));
     if (flag(field(root, "requireToolExecution"), true))
         json_object_object_add(out, "_requireToolExecution", json_object_new_boolean(true));

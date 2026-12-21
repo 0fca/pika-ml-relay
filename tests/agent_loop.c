@@ -77,6 +77,32 @@ int main(void)
         }
         if (getenv("PMR_TEST_DEFERRED_PTR"))
             json_object_object_add(root, "toolScope", json_object_get(json_object_object_get(request, "_ptrScope")));
+        if (getenv("PMR_TEST_MEMORY")) {
+            json_object *history = json_object_new_array(), *memory = json_object_new_array();
+            for (int i = 1; i <= 7; ++i) {
+                json_object_array_add(history, json_tokener_parse("{\"role\":\"user\",\"content\":\"Previous question\"}"));
+                json_object_array_add(history, json_tokener_parse("{\"role\":\"assistant\",\"content\":\"Previous answer\"}"));
+                json_object *r = json_tokener_parse("{\"toolId\":\"fixture.text_stats\",\"toolVersion\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"call\":1,\"arguments\":{\"text\":\"prior-operand-sentinel\"},\"result\":{\"utf8Bytes\":22,\"codePoints\":22,\"lineCount\":1}}");
+                json_object_object_add(r, "turn", json_object_new_int(i));
+                if (getenv("PMR_TEST_MEMORY_STALE"))
+                    json_object_object_add(r, "toolVersion", json_object_new_int(7));
+                if (getenv("PMR_TEST_MEMORY_SCHEMA"))
+                    json_object_object_add(r, "arguments", json_tokener_parse("{\"wrong\":1}"));
+                if (!getenv("PMR_TEST_MEMORY_SCHEMA")) {
+                    json_object *args = json_object_object_get(r, "arguments");
+                    json_object_object_add(args, "needle", json_object_new_string("G"));
+                    json_object_object_add(r, "result", json_tokener_parse("{\"count\":0}"));
+                    if (i == 7) {
+                        json_object_object_add(args, "text", json_object_new_string("SGF6-pl-03.04.17.17_20.04.21.1"));
+                        json_object_object_add(r, "result", json_tokener_parse("{\"count\":1}"));
+                    }
+                }
+                json_object_array_add(memory, r);
+            }
+            json_object_object_add(root, "history", history);
+            json_object_object_add(root, "executionMemory", memory);
+            json_object_object_add(json_object_object_get(root, "limits"), "contextTokens", json_object_new_int(16384));
+        }
         if (getenv("PMR_TEST_REQUIRED"))
             json_object_object_add(root, "requireToolExecution", json_object_new_boolean(true));
         if (getenv("PMR_TEST_REQUIRED_PTR_ONLY")) {

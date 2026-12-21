@@ -10,6 +10,7 @@
 #define AGENT_TOOL_ALIAS_SIZE 40
 
 bool agent_tool_scope_valid(json_object *scope);
+bool agent_tool_memory_valid(json_object *memory, json_object *scope);
 bool agent_tool_catalog_valid(json_object *root);
 void agent_tools_catalog_http(http_s *h);
 /* Strict JSON, including duplicate-key rejection. Caller owns the result. */
