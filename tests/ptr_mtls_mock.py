@@ -200,6 +200,13 @@ def main():
                             assert q["options"]["num_predict"] <= 1024 - 10 - 128
                             if self.server.scenario == "repair_switch":
                                 tool["name"] = "ptr_tool_2"
+                        textual_cases = ("text_leak_repair", "text_leak_repeat", "text_leak_answer", "text_leak_ambiguous", "text_leak_after_dispatch")
+                        if self.server.scenario in ("text_leak_repair", "text_leak_repeat", "text_leak_answer") and self.server.rounds == 2:
+                            assert server.executions == 0
+                            assert "printed a function schema or simulated a tool call" in q["messages"][0]["content"]
+                            assert len(q["messages"]) == 2
+                            assert "fabricated-result-sentinel" not in json.dumps(q)
+                            assert q["options"]["num_predict"] <= 1024 - 10 - 128
                         if self.server.scenario == "small_context":
                             tool["name"] = "ptr_tool_2"
                         if self.server.scenario == "multi" and self.server.rounds == 2:
@@ -244,11 +251,21 @@ def main():
                                 message = {"role": "assistant", "content": "", "tool_calls":[proposal]}
                             else:
                                 message = {"role": "assistant", "content": "Verified answer"}
+                        elif (self.server.scenario in textual_cases and
+                              ((self.server.rounds == 1 and self.server.scenario != "text_leak_after_dispatch") or
+                               (self.server.rounds == 2 and self.server.scenario in ("text_leak_repeat", "text_leak_after_dispatch")))):
+                            schemas = q["tools"][:2] if self.server.scenario == "text_leak_ambiguous" else [q["tools"][0]]
+                            message = {"role": "assistant", "content": "Use the tool: **" + json.dumps(schemas) +
+                                       "**\nOutput from the tool: fabricated-result-sentinel"}
+                        elif self.server.scenario == "text_leak_answer" and self.server.rounds == 2:
+                            message = {"role": "assistant", "content": "Unverified answer"}
+                        elif self.server.scenario == "text_mention":
+                            message = {"role": "assistant", "content": 'Verified answer referring to "ptr_tool_1" in prose.'}
                         elif self.server.scenario == "repair_answer" and self.server.rounds == 2:
                             message = {"role": "assistant", "content": "Unverified answer"}
                         elif self.server.scenario == "direct":
                             message = {"role": "assistant", "content": "Verified answer"}
-                        elif self.server.rounds == 1 or (self.server.scenario in repair_cases and self.server.rounds == 2) or self.server.scenario in ("limit", "duplicate_id") or (self.server.scenario == "multi" and self.server.rounds == 2):
+                        elif self.server.rounds == 1 or (self.server.scenario in repair_cases + ("text_leak_repair",) and self.server.rounds == 2) or self.server.scenario in ("limit", "duplicate_id") or (self.server.scenario == "multi" and self.server.rounds == 2):
                             call = {"function": tool}
                             if self.server.scenario in ("id", "invalid_id", "duplicate_id", "thinking"):
                                 call["id"] = "bad/id" if self.server.scenario == "invalid_id" else "call_6mclrwsu"
@@ -259,8 +276,9 @@ def main():
                                 message["content"] = "private-reasoning-sentinel</think>\n"
 
                         else:
-                            if self.server.scenario in repair_cases:
+                            if self.server.scenario in repair_cases + ("text_leak_repair",):
                                 assert "previous proposal" not in q["messages"][0]["content"]
+                                assert "printed a function schema" not in q["messages"][0]["content"]
                             reply = q["messages"][-1]
                             assert reply["role"] == "tool"
                             assert q["messages"][0]["role"] == "system"
@@ -277,7 +295,7 @@ def main():
                                 elif self.server.scenario == "budget_4096":
                                     assert q["options"]["num_predict"] == 3200
                                 else:
-                                    assert q["options"]["num_predict"] == (1004 if self.server.scenario in ("repair_success", "repair_missing") else 1014)
+                                    assert q["options"]["num_predict"] == (1004 if self.server.scenario in ("repair_success", "repair_missing", "text_leak_repair") else 1014)
                             if self.server.scenario in ("id", "thinking"):
                                 assert reply["tool_call_id"] == "call_6mclrwsu"
                                 assert q["messages"][-2]["tool_calls"][0]["id"] == reply["tool_call_id"]
@@ -333,6 +351,8 @@ def main():
                         ("unknown", False, 0), ("extra", False, 0), ("repair_success", True, 1),
                         ("repair_missing", True, 1), ("repair_switch", False, 0), ("repair_answer", False, 0),
                         ("repair_no_budget", False, 0), ("limit", False, 3),
+                        ("text_leak_repair", True, 1), ("text_leak_repeat", False, 0), ("text_leak_answer", False, 0),
+                        ("text_leak_ambiguous", False, 0), ("text_leak_after_dispatch", False, 1), ("text_mention", True, 0),
                         ("wrong_result", False, 1), ("unsupported", False, 0), ("length", False, 0), ("initial_limit_3072", False, 0), ("small_context", False, 0),
                         ("think_prefix", True, 1), ("think_close", True, 1), ("think_unclosed", False, 1),
                         ("id", True, 1), ("invalid_id", False, 0), ("duplicate_id", False, 1),
@@ -404,6 +424,11 @@ def main():
                             assert '"thinking"' not in proc.stdout
                         assert "private-reasoning-sentinel" not in proc.stdout + proc.stderr
                         assert "private-argument-sentinel" not in proc.stdout + proc.stderr
+                        assert "fabricated-result-sentinel" not in proc.stdout + proc.stderr
+                        if scenario.startswith("text_leak_"):
+                            assert "M3 textual tool output rejected:" in proc.stderr
+                            assert proc.stderr.count("M3 proposal correction scheduled:") == int(scenario in ("text_leak_repair", "text_leak_repeat", "text_leak_answer"))
+                            assert ollama.rounds == (3 if expected else 1 if scenario == "text_leak_ambiguous" else 2)
                         if scenario in ("extra", "repair_success", "repair_missing", "repair_switch", "repair_answer", "repair_no_budget"):
                             category = "unexpected_field" if scenario == "extra" else "missing_field" if scenario == "repair_missing" else "wrong_type"
                             assert "category=" + category in proc.stderr
@@ -413,7 +438,7 @@ def main():
                             if calls:
                                 assert '"status":"completed"' in proc.stdout
                             extra = int(scenario in ("agentic_search_tool", "agentic_tool_search", "agentic_search_only", "agentic_repair_after_search"))
-                            assert ollama.rounds == calls + 1 + extra + int(scenario in ("repair_success", "repair_missing", "agentic_repair_after_search"))
+                            assert ollama.rounds == calls + 1 + extra + int(scenario in ("repair_success", "repair_missing", "agentic_repair_after_search", "text_leak_repair"))
                             if scenario.startswith("agentic_"):
                                 assert server.evidence_calls == extra
                                 assert proc.stdout.count("knowledge-sources ") == 1
@@ -434,6 +459,10 @@ def main():
                                 "repair_switch": "proposal_correction_expected",
                                 "repair_answer": "proposal_correction_expected",
                                 "repair_no_budget": "proposal_arguments",
+                                "text_leak_repeat": "model_textual_tool_schema",
+                                "text_leak_answer": "proposal_correction_expected",
+                                "text_leak_ambiguous": "model_textual_tool_schema",
+                                "text_leak_after_dispatch": "model_textual_tool_schema",
                                 "limit": "tool_call_limit",
                                 "wrong_result": "ptr_invocation",
                                 "unsupported": "model_exchange",

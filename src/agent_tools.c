@@ -351,6 +351,46 @@ json_object *agent_tool_parse(const char *data, size_t length)
     return value;
 }
 
+/* Detect a literal native function schema/call echoed into final answer text.
+   This is a rejection signal only: never convert textual arguments into a
+   native proposal. Keep parsing work bounded and recognize only advertised
+   aliases in a complete JSON function wrapper. A plain mention is harmless. */
+static int textual_tool_schema(const char *answer, json_object *selected, char alias[24])
+{
+    if (!answer || !strstr(answer, "\"ptr_tool_") || !json_object_array_length(selected)) return 0;
+    const char *end = answer + strlen(answer);
+    int found = 0;
+    unsigned candidates = 0;
+    for (const char *p = answer; (p = strchr(p, '{')) && candidates < 64; ++p, ++candidates) {
+        size_t length = (size_t)(end - p);
+        if (length > 8192) length = 8192;
+        cursor c = {p, p + length};
+        if (!unique_value(&c, 0)) continue;
+        json_object *obj = agent_tool_parse(p, (size_t)(c.p - p));
+        if (!obj) continue;
+        json_object *fn = field(obj, "function");
+        const char *name = string(field(fn, "name"));
+        if (name && (!has(obj, "type") || equals(field(obj, "type"), "function")) &&
+            (json_object_is_type(field(fn, "parameters"), json_type_object) ||
+             json_object_is_type(field(fn, "arguments"), json_type_object))) {
+            for (size_t i = 0; i < json_object_array_length(selected); ++i) {
+                char expected[24];
+                alias_for(i, expected);
+                if (strcmp(name, expected)) continue;
+                if (found && strcmp(alias, expected)) {
+                    json_object_put(obj);
+                    return 2; /* Multiple distinct aliases: never guess the intended one. */
+                }
+                snprintf(alias, 24, "%s", expected);
+                found = 1;
+                break;
+            }
+        }
+        json_object_put(obj);
+    }
+    return found;
+}
+
 static bool model_call_id_valid(const char *id)
 {
     if (!id || !*id || strlen(id) > MODEL_CALL_ID_LIMIT) return false;
@@ -848,15 +888,36 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         json_object *entry = NULL, *args = NULL;
         char alias[24];
         int proposal = proposal_checked(response, selected, &entry, &args, alias, &reason, &argument_failure);
+        const char *correction_category = argument_failure;
+        bool textual = false;
+        if (!proposal) {
+            const char *ignored = NULL;
+            const char *content = string(field(field(response, "message"), "content"));
+            const char *answer = answer_without_think_prefix(content, &ignored);
+            int match = textual_tool_schema(answer, selected, alias);
+            if (match) {
+                reason = "model_textual_tool_schema";
+                log_warn("M3 textual tool output rejected: correlation=%s ambiguous=%d dispatched=%d correction_used=%d",
+                    correlation, match > 1, dispatched, correction_used);
+                /* Do not guess among multiple tools or repeat any already
+                   executed PTR operation in response to textual leakage. */
+                if (match != 1 || dispatched > 0) break;
+                textual = true;
+                correction_category = "textual_tool_schema";
+                proposal = -1;
+            }
+        }
         if (proposal < 0) {
-            if (argument_failure) {
-                log_warn("M3 proposal arguments rejected: correlation=%s alias=%s category=%s correction_used=%d",
-                    correlation, alias, argument_failure, correction_used);
-                json_object *bad_call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
-                const char *bad_id = string(field(bad_call, "id"));
-                if (bad_id && (model_id_used(messages, bad_id) || equals(search_call_id, bad_id))) {
-                    reason = "proposal_duplicate_id";
-                    break;
+            if (correction_category) {
+                if (!textual) {
+                    log_warn("M3 proposal arguments rejected: correlation=%s alias=%s category=%s correction_used=%d",
+                        correlation, alias, argument_failure, correction_used);
+                    json_object *bad_call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
+                    const char *bad_id = string(field(bad_call, "id"));
+                    if (bad_id && (model_id_used(messages, bad_id) || equals(search_call_id, bad_id))) {
+                        reason = "proposal_duplicate_id";
+                        break;
+                    }
                 }
                 /* One correction per turn, only for a recognized advertised capability,
                    with positive credit for both correction and final answer. */
@@ -864,17 +925,23 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                     remaining > FOLLOWUP_RESERVE && has(request, "tools")) {
                     json_object *system = json_object_array_get_idx(messages, 0);
                     const char *prior = string(field(system, "content"));
-                    const char *instruction =
+                    const char *instruction = textual ?
+                        "\nYour previous answer printed a function schema or simulated a tool call. No such invocation executed. "
+                        "Re-evaluate the original task independently using only the available data and advertised capabilities. "
+                        "If a tool is needed, emit exactly one native call using its actual argument schema. "
+                        "Do not select a tool based on discarded answer text or print an alleged result." :
                         "\nYour previous proposal for %s was rejected (%s); it did not execute. "
                         "Submit exactly one corrected call to that same capability using its advertised schema. "
                         "Use only the original task and available data. Include all required fields, no extra fields, "
                         "correct types and valid values. For a parameterless capability use {}. Do not answer yet.";
                     if (!prior || !equals(field(system, "role"), "system")) break;
-                    size_t size = strlen(prior) + strlen(instruction) + strlen(alias) + strlen(argument_failure) + 1;
+                    size_t size = strlen(prior) + strlen(instruction) + strlen(alias) + strlen(correction_category) + 1;
                     char *joined = malloc(size);
                     if (!joined) break;
-                    int prefix = snprintf(joined, size, "%s", prior);
-                    snprintf(joined + prefix, size - (size_t)prefix, instruction, alias, argument_failure);
+                    size_t prefix = strlen(prior);
+                    memcpy(joined, prior, prefix);
+                    if (textual) snprintf(joined + prefix, size - prefix, "%s", instruction);
+                    else snprintf(joined + prefix, size - prefix, instruction, alias, correction_category);
                     json_object *updated = json_object_new_string(joined);
                     free(joined);
                     if (!updated) break;
