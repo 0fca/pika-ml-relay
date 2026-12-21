@@ -72,19 +72,21 @@ with tempfile.TemporaryDirectory() as directory:
                 result = json.loads(q["messages"][-1]["content"])
                 scenario = self.server.scenario
                 assert q["messages"][-1]["role"] == "tool"
-                assert set(result) == {"evidence", "searchCoverage"}, result
-                partial = scenario in ("partial", "partial_empty", "partial_irrelevant", "omitted")
-                expected_coverage = (
-                    "The returned passages may answer the question. Other sources or passages may not have been checked or included."
-                    if partial else "Search covered the requested scope.")
-                assert result["searchCoverage"] == expected_coverage, result
+                assert set(result) == {"evidence"}, result
+                # Coverage must never affect the post-search model request.
+                assert b'"retrievalComplete"' not in wire and b'"searchCoverage"' not in wire
+                assert "search coverage" not in q["messages"][0]["content"].lower()
                 assert bool(result["evidence"]) == (scenario not in ("empty", "partial_empty"))
                 if result["evidence"]:
                     assert len(result["evidence"]) == 1
                     assert result["evidence"][0]["source"] == "S1"
                     assert result["evidence"][0]["text"] == (
                         "Unrelated cloud infrastructure." if scenario == "partial_irrelevant" else "Demo login test333.")
-                assert "retrievalComplete" not in result
+                if scenario in ("search", "empty"):
+                    self.server.control_wires[scenario] = q
+                elif scenario in ("partial", "partial_empty", "omitted"):
+                    control = "empty" if scenario == "partial_empty" else "search"
+                    assert q == self.server.control_wires[control], (scenario, q)
                 assert not q["tools"]
                 # This is a wire-contract test, not model quality evaluation.
                 message = {"role": "assistant", "content": "Verified answer"}
@@ -97,6 +99,7 @@ with tempfile.TemporaryDirectory() as directory:
         provider.socket = ctx.wrap_socket(provider.socket, server_side=True)
         threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (provider, model)]
         for t in threads: t.start()
+        model.control_wires = {}
         try:
             for scenario, expected, calls in (("direct", True, 0), ("search", True, 1),
                     ("empty", True, 1), ("partial", True, 1), ("partial_empty", True, 1),
