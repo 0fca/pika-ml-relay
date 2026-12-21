@@ -50,7 +50,8 @@ with tempfile.TemporaryDirectory() as directory:
             assert b"ng1.opaque" not in wire and b"_knowledgeRequest" not in wire
             q = json.loads(wire)
             self.server.rounds += 1
-            assert q["think"] is False
+            assert q["think"] is (self.server.scenario == "thinking")
+            assert len(wire) + 512 + q["options"]["num_predict"] <= 8192
             if self.server.rounds == 1:
                 assert provider.calls == 0
                 assert len(q["tools"]) == 1
@@ -71,8 +72,14 @@ with tempfile.TemporaryDirectory() as directory:
                 assert provider.calls == 1
                 result = json.loads(q["messages"][-1]["content"])
                 scenario = self.server.scenario
-                assert q["messages"][-1]["role"] == "tool"
-                assert set(result) == {"evidence"}, result
+                assert q["messages"][-1]["role"] == "user"
+                assert set(result) == {"question", "evidence"}, result
+                assert result["question"] == "What is the login?"
+                assert not any("tool_calls" in m or m["role"] == "tool" for m in q["messages"])
+                assert "Grounded answer policy" in q["messages"][0]["content"]
+                assert "Execution response policy" not in q["messages"][0]["content"]
+                assert "invoke knowledge search" not in q["messages"][0]["content"]
+                assert "retrievalPending" not in result
                 # Coverage must never affect the post-search model request.
                 assert b'"retrievalComplete"' not in wire and b'"searchCoverage"' not in wire
                 assert "search coverage" not in q["messages"][0]["content"].lower()
@@ -87,10 +94,22 @@ with tempfile.TemporaryDirectory() as directory:
                 elif scenario in ("partial", "partial_empty", "omitted"):
                     control = "empty" if scenario == "partial_empty" else "search"
                     assert q == self.server.control_wires[control], (scenario, q)
-                assert not q["tools"]
+                assert "tools" not in q and "format" not in q
                 # This is a wire-contract test, not model quality evaluation.
-                message = {"role": "assistant", "content": "Verified answer"}
-            send(self, {"message": message, "done": True, "done_reason": "stop", "eval_count": 8})
+                content = {"prefix_unclosed": "<think>private-sentinel",
+                           "prefix_embedded": "private-sentinel</think>Answer",
+                           "prefix_repeated": "</think></think>Answer",
+                           "prefix_clean": "<think>private-sentinel</think>Verified answer"}.get(scenario, "Verified answer")
+                message = {"role": "assistant", "content": content}
+            if self.server.scenario == "thinking":
+                data = (json.dumps({"message": {"role": "assistant", "thinking": "Typed mock thinking"}, "done": False}) + "\n" +
+                        json.dumps({"message": message, "done": True, "done_reason": "stop", "eval_count": 8}) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                send(self, {"message": message, "done": True, "done_reason": "stop", "eval_count": 8})
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider, \
          http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
@@ -106,7 +125,10 @@ with tempfile.TemporaryDirectory() as directory:
                     ("partial_irrelevant", True, 1), ("omitted", True, 1),
                     ("denied", False, 1), ("invalid_flag", False, 1), ("arguments", False, 0), ("repeat", False, 1),
                     ("history_first", True, 1), ("history", True, 0), ("adaptive", True, 0), ("history_search", True, 1),
-                    ("too_large", False, 0)):
+                    ("too_large", False, 0), ("thinking", True, 1),
+                    ("prefix_clean", True, 1), ("prefix_unclosed", False, 1),
+                    ("prefix_embedded", False, 1), ("prefix_repeated", False, 1),
+                    ("concise", True, 1)):
                 provider.scenario = model.scenario = scenario
                 provider.calls = model.rounds = 0
                 history_prompt = {"history_first": "1561", "history": "1561", "adaptive": "3600", "history_search": "2050",
@@ -114,6 +136,8 @@ with tempfile.TemporaryDirectory() as directory:
                 run = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=15, env={**os.environ,
                     **({"PMR_TEST_HISTORY_PROMPT": history_prompt} if history_prompt else {}),
                     **({"PMR_TEST_NO_HISTORY": "1"} if scenario == "history_first" else {}),
+                    **({"PMR_TEST_THINKING": "1"} if scenario == "thinking" else {}),
+                    **({"PMR_TEST_PROFILE": "concise"} if scenario == "concise" else {}),
                     "PMR_TEST_DEFERRED": "1", "PMR_PTR_ENABLED": "false",
                     "PMR_PROVIDER_NOTE_URL": f"https://localhost:{provider.server_port}/evidence",
                     "PMR_PROVIDER_CA_FILE": str(p / "cert.pem"),
@@ -142,6 +166,18 @@ with tempfile.TemporaryDirectory() as directory:
                     assert "on-demand prompt allocation:" in run.stderr, run.stderr
                 if scenario == "too_large":
                     assert model.rounds == 0 and "stage=context_budget" in run.stderr, run.stderr
+                if scenario.startswith("prefix_"):
+                    assert "private-sentinel" not in run.stdout + run.stderr
+                    if scenario != "prefix_clean":
+                        assert "stage=model_invalid_answer_prefix" in run.stderr
+                        classification = {"prefix_unclosed": "unclosed_open", "prefix_embedded": "embedded_delimiter",
+                                          "prefix_repeated": "repeated_prefix"}[scenario]
+                        assert "prefix_failure=" + classification in run.stderr
+                if scenario == "thinking":
+                    assert run.stdout.count('"thinking":"Typed mock thinking"') == 2
+                    assert "Typed mock thinking" not in run.stderr
+                if expected and calls:
+                    assert model.rounds == 2 and "M3 grounded answer preparation:" in run.stderr
                 print(scenario, "passed")
         finally:
             provider.shutdown()

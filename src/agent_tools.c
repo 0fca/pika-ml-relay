@@ -636,8 +636,9 @@ static bool model_id_used(json_object *messages, const char *id)
 /* Some Ollama templates put a leading reasoning delimiter in content even
  * with think=false. Only normalize that reserved prefix; do not strip markup
  * within a normal answer or expose a raw reasoning block to the client. */
-static const char *answer_without_think_prefix(const char *content)
+static const char *answer_without_think_prefix(const char *content, const char **failure)
 {
+    *failure = "missing_content";
     if (!content) return NULL;
     const char *p = content;
     while (*p && isspace((unsigned char)*p)) ++p;
@@ -645,18 +646,57 @@ static const char *answer_without_think_prefix(const char *content)
     if (!strncmp(p, open, sizeof(open) - 1)) {
         const char *end = strstr(p + sizeof(open) - 1, close);
         const char *nested = strstr(p + sizeof(open) - 1, open);
-        if (!end || (nested && nested < end)) return NULL;
+        if (!end) { *failure = "unclosed_open"; return NULL; }
+        if (nested && nested < end) { *failure = "nested_open"; return NULL; }
         p = end + sizeof(close) - 1;
     } else if (!strncmp(p, close, sizeof(close) - 1)) {
         p += sizeof(close) - 1;
     } else {
-        return *p && !strstr(p, close) ? content : NULL;
+        if (!*p) { *failure = "whitespace_only"; return NULL; }
+        if (strstr(p, close) || strstr(p, open)) { *failure = "embedded_delimiter"; return NULL; }
+        return content;
     }
 
     while (*p && isspace((unsigned char)*p)) ++p;
-    if (!*p || !strncmp(p, open, sizeof(open) - 1) ||
-        !strncmp(p, close, sizeof(close) - 1)) return NULL;
+    if (!*p) { *failure = "empty_after_prefix"; return NULL; }
+    if (!strncmp(p, open, sizeof(open) - 1) || !strncmp(p, close, sizeof(close) - 1)) {
+        *failure = "repeated_prefix"; return NULL;
+    }
+    if (strstr(p, close) || strstr(p, open)) { *failure = "embedded_delimiter"; return NULL; }
     return p;
+}
+
+/* The search call is internal orchestration, not a model-facing historical
+   tool result. Inject only validated passages into the original current-user
+   JSON envelope. Leave complete authorized history pairs and native PTR
+   call/result pairs untouched, with the original question and context. */
+static bool ground_request(json_object *messages, size_t user_index, json_object *knowledge,
+    json_object *evidence, bool tools_available)
+{
+    json_object *user = json_object_array_get_idx(messages, user_index);
+    const char *content = string(field(user, "content"));
+    if (!equals(field(user, "role"), "user") || !content) return false;
+    json_object *data = agent_tool_parse(content, strlen(content));
+    json_object *passages = field(evidence, "evidence");
+    json_object *system = execution_grounded_system(knowledge, tools_available);
+    const char *question = string(field(knowledge, "question"));
+    bool ok = data && system && question && equals(field(data, "question"), question) &&
+        json_object_is_type(passages, json_type_array);
+    if (ok) {
+        json_object_object_del(data, "retrievalPending");
+        json_object_object_add(data, "evidence", json_object_get(passages));
+        const char *wire = json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN);
+        json_object *replacement = wire ? json_object_new_string(wire) : NULL;
+        if (!replacement) ok = false;
+        else {
+            json_object_object_add(user, "content", replacement);
+            json_object_array_put_idx(messages, 0, system);
+            system = NULL;
+        }
+    }
+    json_object_put(data);
+    json_object_put(system);
+    return ok;
 }
 
 bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, const char **failure_code)
@@ -665,7 +705,9 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     bool ok = false;
     const char *reason = "invalid_prepared_request";
     int round = 0, dispatched = 0;
-    json_object *knowledge = NULL, *knowledge_entry = NULL;
+    json_object *knowledge = NULL, *knowledge_entry = NULL, *search_call_id = NULL;
+    const char *prefix_failure = "-";
+    size_t current_user_index = 0;
     bool retrieval_done = false;
     em_phase model_phase = EM_INITIAL;
     json_object *request = agent_tool_parse(prepared, strlen(prepared)), *response = NULL, *catalog = NULL, *selected = NULL;
@@ -682,6 +724,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     pthread_t watcher;
     if (!request || ctx < 0 || remaining < 0 || now < 0 || remaining_ms <= 0 ||
         !json_object_is_type(messages, json_type_array)) goto cleanup;
+    current_user_index = json_object_array_length(messages) ? json_object_array_length(messages) - 1 : 0;
     knowledge = json_object_get(field(request, "_knowledgeRequest"));
     json_object_object_del(request, "_knowledgeRequest");
     reason = "ptr_config";
@@ -776,7 +819,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             reason = "model_empty_answer";
             if (!content || !*content) break;
             reason = "model_invalid_answer_prefix";
-            const char *answer = answer_without_think_prefix(content);
+            const char *answer = answer_without_think_prefix(content, &prefix_failure);
             if (!answer) break;
             json_object *frame = json_object_new_object(), *message = json_object_new_object();
             json_object_object_add(message, "role", json_object_new_string("assistant"));
@@ -805,7 +848,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         json_object *call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
         const char *model_id = string(field(call, "id"));
         reason = "proposal_duplicate_id";
-        if (model_id_used(messages, model_id)) break;
+        if (model_id_used(messages, model_id) || (model_id && equals(search_call_id, model_id))) break;
         if (calls == 0) {
             /* Modify only the server-owned system message, not native call/result roles. */
             json_object *system = json_object_array_get_idx(messages, 0);
@@ -820,7 +863,6 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                 free(joined);
             }
         }
-        append_call(messages, alias, args, model_id);
         if (entry == knowledge_entry) {
             reason = "knowledge_retrieval";
             if (retrieval_done || round_budget(request, ctx, FOLLOWUP_RESERVE) < FOLLOWUP_RESERVE) break;
@@ -832,18 +874,26 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             }
             retrieval_done = true;
             model_phase = EM_POST_RETRIEVAL;
-            append_result(messages, alias, evidence, model_id);
-            json_object_put(evidence);
+            search_call_id = json_object_get(field(call, "id"));
             /* The internal capability is last; remove it after its single use.
                Existing PTR aliases/pins are unchanged. */
             json_object_array_del_idx(selected, json_object_array_length(selected)-1, 1);
-            json_object_object_add(request, "tools", schemas(selected));
+            bool tools_available = json_object_array_length(selected) > 0 && calls + 1 < AGENT_TOOL_MAX_CALLS;
+            if (tools_available) json_object_object_add(request, "tools", schemas(selected));
+            else json_object_object_del(request, "tools");
+            reason = "grounded_request";
+            bool grounded = ground_request(messages, current_user_index, knowledge, evidence, tools_available);
+            json_object_put(evidence);
+            if (!grounded) break;
+            log_info("M3 grounded answer preparation: correlation=%s remaining_tools=%zu", correlation,
+                tools_available ? json_object_array_length(selected) : 0);
             json_object_put(response);
             response = NULL;
             reason = "knowledge_result_context_budget";
             if (round_budget(request, ctx, FOLLOWUP_RESERVE) < FOLLOWUP_RESERVE) break;
             continue;
         }
+        append_call(messages, alias, args, model_id);
         /* Reserve the maximum escaped result and enough room for final inference.
            Subsequent rounds recalculate their actual available context. */
         reason = "tool_result_context_budget";
@@ -890,15 +940,16 @@ cleanup:
         if (atomic_load(&turn.cancelled)) em_terminal_hint(EM_CANCELLED);
         else if (ptr_mono_ms() >= deadline) em_terminal_hint(EM_TIMEOUT);
         const char *serialized = request ? json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN) : NULL;
-        log_warn("M3 tool turn failed: stage=%s correlation=%s round=%d dispatched=%d context=%d remaining_output=%d request_bytes=%zu",
+        log_warn("M3 tool turn failed: stage=%s correlation=%s round=%d dispatched=%d context=%d remaining_output=%d request_bytes=%zu prefix_failure=%s",
             reason, correlation[0] ? correlation : "-", round, dispatched, ctx, remaining,
-            serialized ? strlen(serialized) : 0);
+            serialized ? strlen(serialized) : 0, prefix_failure);
     }
     json_object_put(response);
     json_object_put(request);
     json_object_put(selected);
     json_object_put(catalog);
     json_object_put(knowledge_entry);
+    json_object_put(search_call_id);
     json_object_put(knowledge);
     return ok;
 }

@@ -193,13 +193,27 @@ def main():
                         if self.server.scenario.startswith("agentic_"):
                             assert "_knowledgeRequest" not in q and "ng1.opaque" not in json.dumps(q)
                             sequence = {"agentic_tool_only": [1], "agentic_search_tool": [3, 1],
-                                        "agentic_tool_search": [1, 3]}[self.server.scenario]
+                                        "agentic_tool_search": [1, 3], "agentic_duplicate_search_id": [3, 1]}[self.server.scenario]
                             if self.server.rounds == 1:
                                 assert server.evidence_calls == 0
+                            search_done = 3 in sequence[:self.server.rounds - 1]
+                            if search_done:
+                                assert "Grounded answer policy" in q["messages"][0]["content"]
+                                data = json.loads(q["messages"][1]["content"])
+                                assert set(data) == {"question", "evidence"} and data["question"] == "What is the login?"
+                                assert data["evidence"] and data["evidence"][0]["source"] == "S1"
+                                assert all(m.get("tool_name") != "ptr_tool_3" for m in q["messages"])
+                                assert [t["function"]["name"] for t in q["tools"]] == ["ptr_tool_1", "ptr_tool_2"]
+                                if 1 in sequence[:self.server.rounds - 1]:
+                                    assert q["messages"][-1]["role"] == "tool"
+                                    assert json.loads(q["messages"][-1]["content"])["codePoints"] == 3
                             if self.server.rounds <= len(sequence):
                                 choice = sequence[self.server.rounds - 1]
                                 tool = {"name": f"ptr_tool_{choice}", "arguments": {} if choice == 3 else {"text": "Ł😀\n"}}
-                                message = {"role": "assistant", "content": "", "tool_calls":[{"function":tool}]}
+                                proposal = {"function": tool}
+                                if self.server.scenario == "agentic_duplicate_search_id":
+                                    proposal["id"] = "same_call"
+                                message = {"role": "assistant", "content": "", "tool_calls":[proposal]}
                             else:
                                 message = {"role": "assistant", "content": "Verified answer"}
                         elif self.server.scenario == "direct":
@@ -291,7 +305,7 @@ def main():
                         ("budget_4096", True, 1), ("missing_count", False, 0), ("invalid_count", False, 0),
                         ("number_only", True, 1), ("number_with_evidence", True, 1), ("sentence", True, 1),
                         ("cancel_after_tool", False, 1), ("timeout", False, 0),
-                        ("agentic_tool_only", True, 1), ("agentic_search_tool", True, 1), ("agentic_tool_search", True, 1)):
+                        ("agentic_tool_only", True, 1), ("agentic_search_tool", True, 1), ("agentic_tool_search", True, 1), ("agentic_duplicate_search_id", False, 0)):
                         ollama.scenario = scenario
                         ollama.rounds = 0
                         server.executions = 0
@@ -381,6 +395,7 @@ def main():
                                 "think_unclosed": "model_invalid_answer_prefix",
                                 "invalid_id": "proposal_call_shape",
                                 "duplicate_id": "proposal_duplicate_id",
+                                "agentic_duplicate_search_id": "proposal_duplicate_id",
                                 "thinking_truncated": "model_exchange",
                                 "unexpected_thinking": "model_exchange",
                                 "truncated": "model_exchange",

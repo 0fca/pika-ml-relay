@@ -18,6 +18,7 @@ void execution_unregister(http_sse_s *sse);
 void execution_handle_post(http_s *h);
 bool execution_validate(const char *body, size_t length);
 char *execution_prepare(const char *body, size_t length, http_sse_s *sse, long *remaining_ms, bool *structured, size_t *source_count, bool *tool_mode);
+json_object *execution_grounded_system(json_object *root, bool tools_available);
 json_object *execution_deferred_retrieve(json_object *root, http_sse_s *sse, long remaining_ms);
 /* Returns an owned, normalized terminal frame only for a valid structured answer. */
 char *execution_structured_answer(const char *body, size_t length, size_t source_count);

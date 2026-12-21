@@ -55,6 +55,10 @@ int main(void)
             "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":4096,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60}}";
         long left = 0; bool structured = false, tools = false; size_t sources = 0;
         json_object *root = json_tokener_parse(body);
+        if (getenv("PMR_TEST_THINKING"))
+            json_object_object_add(root, "think", json_object_new_boolean(true));
+        const char *profile = getenv("PMR_TEST_PROFILE");
+        if (profile) json_object_object_add(root, "responseProfile", json_object_new_string(profile));
         const char *history_prompt = getenv("PMR_TEST_HISTORY_PROMPT");
         if (history_prompt) {
             int length = atoi(history_prompt);
