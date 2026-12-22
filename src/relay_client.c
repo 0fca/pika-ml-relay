@@ -1,6 +1,7 @@
 #include "main.h"
 #include "execution.h"
 #include "agent_tools.h"
+#include "action_proposals.h"
 #include "execution_metrics.h"
 #include "plain_request.h"
 #include <openssl/crypto.h>
@@ -162,6 +163,7 @@ typedef struct {
     bool execution;
     bool structured;
     bool tool_mode;
+    bool action_mode;
     size_t source_count;
     size_t output_bytes;
     size_t answer_bytes;
@@ -230,8 +232,8 @@ static size_t rag_write(char *ptr, size_t size, size_t nmemb, void *userdata)
     rag_stream_t *stream = userdata;
     if (size && nmemb > SIZE_MAX / size) return 0;
     size_t len = size * nmemb;
-    if (stream->structured) {
-        if (len > 65536U - stream->used) { stream->failed = true; return 0; }
+    if (stream->structured || stream->action_mode) {
+        if (len > PMR_ACTION_RECORD_LIMIT - stream->used) { stream->failed = true; return 0; }
         memcpy(stream->line + stream->used, ptr, len);
         stream->used += len;
         return len;
@@ -264,7 +266,7 @@ static void *rag_worker(void *arg)
     if (stream->execution) {
         em_begin(stream->accepted);
         size_t length = strlen(stream->request);
-        char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms, &stream->structured, &stream->source_count, &stream->tool_mode);
+        char *prepared = execution_prepare(stream->request, length, stream->sse, &remaining_ms, &stream->structured, &stream->source_count, &stream->tool_mode, &stream->action_mode);
         OPENSSL_cleanse(stream->request, length);
         free(stream->request);
         stream->request = prepared;
@@ -295,7 +297,7 @@ static void *rag_worker(void *arg)
     }
     int64_t model_start = em_now();
     int budget = -1;
-    if (stream->execution && em_enabled()) {
+    if (stream->execution && (em_enabled() || stream->action_mode)) {
         json_object *root = agent_tool_parse(stream->request, strlen(stream->request)), *opts = NULL, *value = NULL;
         if (root && json_object_object_get_ex(root, "options", &opts) &&
             json_object_object_get_ex(opts, "num_predict", &value) && json_object_is_type(value, json_type_int))
@@ -321,9 +323,40 @@ static void *rag_worker(void *arg)
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms);
         curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+        if (stream->action_mode) {
+            curl_easy_setopt(curl, CURLOPT_PROXY, "");
+            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+        }
         result = curl_easy_perform(curl);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        if (stream->structured) {
+        if (stream->action_mode) {
+            /* The entire upstream response is buffered and validated before the
+             * proposal is emitted. Never emit native calls, answer text or tool results. */
+            if (result == CURLE_OK && status == 200 && !stream->failed &&
+                http_sse2uuid(stream->sse) != -1) {
+                json_object *root = agent_tool_parse(stream->line, stream->used);
+                json_object *proposal = action_proposal_result(root, budget);
+                if (proposal) {
+                    const char *wire = json_object_to_json_string_ext(proposal, JSON_C_TO_STRING_PLAIN);
+                    json_object *count = NULL;
+                    json_object_object_get_ex(root, "eval_count", &count);
+                    char terminal[256];
+                    int n = snprintf(terminal, sizeof(terminal),
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"action_proposal\",\"eval_count\":%d}",
+                        json_object_get_int(count));
+                    stream->done = wire && n > 0 && (size_t)n < sizeof(terminal) &&
+                        rag_emit(stream, "action-proposal", wire, strlen(wire)) == 0 &&
+                        rag_emit(stream, "usermessage-chk", terminal, (size_t)n) == 0;
+                    if (stream->done && em_enabled()) stream->terminal = json_object_get(root);
+                }
+                json_object_put(proposal);
+                json_object_put(root);
+            }
+            if (!stream->done) {
+                stream->failed = true;
+                log_warn("Execution V1 action proposal rejected or incomplete.");
+            }
+        } else if (stream->structured) {
             if (stream->execution && em_enabled() && result == CURLE_OK && status == 200)
                 stream->terminal = agent_tool_parse(stream->line, stream->used);
             if (result == CURLE_OK && status == 200 && !stream->failed) {
@@ -374,6 +407,10 @@ static void *rag_worker(void *arg)
     }
     if (curl) curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
+    if (stream->action_mode) {
+        if (stream->line) OPENSSL_cleanse(stream->line, stream->used);
+        if (stream->request) OPENSSL_cleanse(stream->request, strlen(stream->request));
+    }
     free(stream->line);
     free(stream->request);
     http_sse_free(stream->sse);

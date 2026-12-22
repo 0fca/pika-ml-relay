@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "execution.h"
+#include "action_proposals.h"
+#include "agent_tools.h"
 #include <json-c/json.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,16 +98,16 @@ static void test_workspace_preparation(const char *url)
     char prompt[1001]; memset(prompt, 'x', sizeof(prompt)-1); prompt[sizeof(prompt)-1] = 0;
     json_object_object_add(req, "systemPrompt", json_object_new_string(prompt));
     const char *encoded = json_object_to_json_string_ext(req, JSON_C_TO_STRING_PLAIN);
-    long remaining = 0; bool structured = false, tool_mode = false; size_t sources = 0;
+    long remaining = 0; bool structured = false, tool_mode = false, action_mode = false; size_t sources = 0;
     json_object *first = json_tokener_parse(encoded);
     json_object_object_add(first, "history", json_object_new_array());
     json_object_object_del(first, "conversationContext");
     json_object_object_add(first, "question", json_object_new_string("What is the login?"));
     const char *first_body = json_object_to_json_string_ext(first, JSON_C_TO_STRING_PLAIN);
-    char *initial = execution_prepare(first_body, strlen(first_body), NULL, &remaining, &structured, &sources, &tool_mode);
+    char *initial = execution_prepare(first_body, strlen(first_body), NULL, &remaining, &structured, &sources, &tool_mode, &action_mode);
     check(initial && tool_mode && sources == 1, "initial grounded Workspace turn prepares");
     free(initial); json_object_put(first);
-    char *prepared = execution_prepare(encoded, strlen(encoded), NULL, &remaining, &structured, &sources, &tool_mode);
+    char *prepared = execution_prepare(encoded, strlen(encoded), NULL, &remaining, &structured, &sources, &tool_mode, &action_mode);
     check(prepared && tool_mode && !structured && remaining > 0, "grounded Workspace follow-up prepares with 8192/4096 budget");
     json_object *out = json_tokener_parse(prepared);
     json_object *messages = json_object_object_get(out, "messages");
@@ -116,8 +118,96 @@ static void test_workspace_preparation(const char *url)
     check(sources == 0, "empty successful retrieval does not preclude tool turn");
     json_object_put(out); json_object_put(req); free(prepared);
 }
+
+static void test_action_proposal_contract(void)
+{
+    const char *base =
+        "{\"version\":1,\"model\":\"mock\",\"systemPrompt\":\"\",\"question\":\"Draft a Note\","
+        "\"history\":[],\"knowledgeSources\":[],\"workspaceHistory\":true,\"think\":false,"
+        "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":2048,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60}";
+    const char *scope = ",\"actionScope\":{\"mode\":\"proposalOnly\",\"capabilities\":[\"note.create.v1\"]}";
+    char body[4096];
+    check(unsetenv("PMR_ACTION_PROPOSALS_ENABLED") == 0, "disable action feature");
+    snprintf(body, sizeof(body), "%s%s}", base, scope);
+    check(!execution_validate(body, strlen(body)), "actions off by default");
+    check(setenv("PMR_ACTION_PROPOSALS_ENABLED", "1", 1) == 0, "enable action test");
+    check(execution_validate(body, strlen(body)), "valid proposal-only scope");
+    long remaining = 0; bool structured = false, tools = false, action = false; size_t sources = 0;
+    char *prepared = execution_prepare(body, strlen(body), NULL, &remaining, &structured, &sources, &tools, &action);
+    check(prepared && action && !tools && !structured && remaining > 0, "isolated proposal preparation");
+    json_object *out = agent_tool_parse(prepared, strlen(prepared)), *schema = NULL, *stream = NULL, *think = NULL;
+    check(out && json_object_object_get_ex(out, "tools", &schema) && json_object_array_length(schema) == 1 &&
+        json_object_object_get_ex(out, "stream", &stream) && !json_object_get_boolean(stream) &&
+        json_object_object_get_ex(out, "think", &think) && !json_object_get_boolean(think) &&
+        strstr(prepared, "note_create_v1") && !strstr(prepared, "actionScope") &&
+        !strstr(prepared, "_ptrScope"), "native schema only, no action scope or PTR metadata");
+    json_object_put(out); free(prepared);
+    const char *conflicts[] = {
+        ",\"toolScope\":null",
+        ",\"requireToolExecution\":true",
+        ",\"retrievalMode\":\"required\"",
+        ",\"retrievalMode\":\"onDemand\"",
+        ",\"executionMemory\":[]",
+        ",\"workspaceHistory\":false",
+        ",\"think\":true"
+    };
+    for (size_t i = 0; i < sizeof(conflicts)/sizeof(conflicts[0]); ++i) {
+        snprintf(body, sizeof(body), "%s%s%s}", base, scope, conflicts[i]);
+        check(!execution_validate(body, strlen(body)), "reject incompatible or duplicate action fields");
+    }
+    const char *invalid_scopes[] = {
+        "null", "{\"mode\":\"write\",\"capabilities\":[\"note.create.v1\"]}",
+        "{\"mode\":\"proposalOnly\",\"capabilities\":[\"note.delete.v1\"]}",
+        "{\"mode\":\"proposalOnly\",\"capabilities\":[\"note.create.v1\",\"note.create.v1\"]}",
+        "{\"mode\":\"proposalOnly\",\"capabilities\":[\"note.create.v1\"],\"bucketId\":\"spoof\"}"
+    };
+    for (size_t i = 0; i < sizeof(invalid_scopes)/sizeof(invalid_scopes[0]); ++i) {
+        snprintf(body, sizeof(body), "%s,\"actionScope\":%s}", base, invalid_scopes[i]);
+        check(!execution_validate(body, strlen(body)), "reject unknown action or mode");
+    }
+    check(unsetenv("PMR_ACTION_PROPOSALS_ENABLED") == 0, "restore default");
+    snprintf(body, sizeof(body), "%s}", base);
+    check(execution_validate(body, strlen(body)), "legacy request unchanged when disabled");
+}
+static json_object *proposal_response(const char *message, const char *reason, int tokens)
+{
+    char wire[2048];
+    snprintf(wire, sizeof(wire), "{\"message\":%s,\"done\":true,\"done_reason\":\"%s\",\"eval_count\":%d}", message, reason, tokens);
+    json_object *response = agent_tool_parse(wire, strlen(wire));
+    json_object *result = action_proposal_result(response, 512);
+    json_object_put(response);
+    return result;
+}
+static void test_native_action_response(void)
+{
+    const char *valid = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"Zażółć\"}}}]}";
+    json_object *result = proposal_response(valid, "stop", 42);
+    check(result && strstr(json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN), "\"actionId\":\"note.create.v1\""), "valid native proposal");
+    json_object_put(result);
+    check(!proposal_response(valid, "length", 42), "no truncated proposal");
+    check(!proposal_response(valid, "stop", 513), "no overbudget proposal");
+    check(!proposal_response(valid, "stop", 0), "no missing token accounting");
+    const char *bad[] = {
+        "{\"role\":\"assistant\",\"content\":\"Note created\"}",
+        "{\"role\":\"assistant\",\"content\":\"{\\\"actionId\\\":\\\"note.create.v1\\\"}\"}",
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"note.create.v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"Body\"}}}]}",
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"Body\",\"bucketId\":\"other\"}}}]}",
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"Body\",\"approved\":true}}}]}",
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"\\u0000\"}}}]}",
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"title\":\"Changed\",\"content\":\"Body\"}}}]}",
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":\"{}\"}}]}",
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"Body\"}}},{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Duplicate\",\"content\":\"Body\"}}}]}",
+        "{\"role\":\"assistant\",\"content\":\"Created\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"Body\"}}}]}",
+        "{\"role\":\"assistant\",\"thinking\":\"approve\",\"tool_calls\":[{\"function\":{\"name\":\"note_create_v1\",\"arguments\":{\"title\":\"Test\",\"content\":\"Body\"}}}]}"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i)
+        check(!proposal_response(bad[i], "stop", 42), "reject malformed, textual or multiple action calls");
+}
+
 int main(void)
 {
+    test_action_proposal_contract();
+    test_native_action_response();
     test_conversation_contract();
     const char *url = getenv("PMR_TEST_PROVIDER_URL");
     if (url) test_workspace_preparation(url);
