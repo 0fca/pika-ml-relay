@@ -14,7 +14,7 @@ static void proposal(const char *body, int expected)
     json_object *root = agent_tool_parse(body, strlen(body));
     json_object *selected = json_tokener_parse("[{\"inputSchema\":{\"text\":\"string\"}}]");
     json_object *entry, *args;
-    char alias[24];
+    char alias[AGENT_TOOL_ALIAS_SIZE];
     check(root && agent_tool_proposal(root, selected, &entry, &args, alias) == expected, body);
     json_object_put(selected);
     json_object_put(root);

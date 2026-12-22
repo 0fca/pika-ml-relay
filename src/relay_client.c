@@ -286,6 +286,7 @@ static void *rag_worker(void *arg)
             rag_emit(stream, "errmessage", error, strlen(error));
         }
         em_finish(ok ? EM_OK : http_sse2uuid(stream->sse) == -1 ? EM_CANCELLED : EM_FAILED);
+        OPENSSL_cleanse(stream->request, strlen(stream->request));
         free(stream->request);
         http_sse_free(stream->sse);
         execution_release_slot();
