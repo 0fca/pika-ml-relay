@@ -565,7 +565,7 @@ def main():
                             assert 'pmr_execution_duration_seconds_count{phase="turn",outcome="timeout"} 1' in proc.stdout
                         if scenario.startswith("budget_"):
                             assert 'pmr_execution_model_generated_tokens_total{phase="initial",outcome="ok"} 896' in proc.stdout
-                            assert "remaining_before=" in proc.stderr
+                            assert "remaining_before=" in proc.stdout
                             if scenario == "budget_2048":
                                 assert 'pmr_execution_model_output_limit_total{phase="post_tool",outcome="failed"} 1' in proc.stdout
                         if scenario in ("length", "initial_limit_3072"):
@@ -573,7 +573,7 @@ def main():
                             assert ollama.rounds == 1
                         if scenario == "initial_limit_3072":
                             assert 'pmr_execution_model_generated_tokens_total{phase="initial",outcome="failed"} 2304' in proc.stdout
-                            assert "remaining_after=768" in proc.stderr
+                            assert "remaining_after=768" in proc.stdout
                         if scenario == "budget_2048":
                             assert "failure_code=PMR_TOOL_FOLLOWUP_OUTPUT_LIMIT" in proc.stderr
                         if scenario in ("thinking", "thinking_truncated"):
@@ -589,12 +589,12 @@ def main():
                         assert "fabricated-result-sentinel" not in proc.stdout + proc.stderr
                         if scenario.startswith("text_leak_"):
                             assert "M3 textual tool output rejected:" in proc.stderr
-                            assert proc.stderr.count("M3 proposal correction scheduled:") == int(scenario in ("text_leak_repair", "text_leak_repeat", "text_leak_answer"))
+                            assert proc.stdout.count("M3 proposal correction scheduled:") == int(scenario in ("text_leak_repair", "text_leak_repeat", "text_leak_answer"))
                             assert ollama.rounds == (3 if expected else 1 if scenario == "text_leak_ambiguous" else 2)
                         if scenario in ("extra", "repair_success", "repair_missing", "repair_switch", "repair_answer", "repair_no_budget"):
                             category = "unexpected_field" if scenario == "extra" else "missing_field" if scenario == "repair_missing" else "wrong_type"
                             assert "category=" + category in proc.stderr
-                            assert proc.stderr.count("M3 proposal correction scheduled:") == (0 if scenario == "repair_no_budget" else 1)
+                            assert proc.stdout.count("M3 proposal correction scheduled:") == (0 if scenario == "repair_no_budget" else 1)
                             assert ollama.rounds == (3 if expected else 1 if scenario == "repair_no_budget" else 2)
                         if expected:
                             if calls:

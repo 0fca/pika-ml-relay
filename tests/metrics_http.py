@@ -57,11 +57,12 @@ for flags in range(4):
     finally:
         proc.terminate()
         try:
-            _, logs = proc.communicate(timeout=10)
+            stdout, stderr = proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
-            _, logs = proc.communicate()
+            stdout, stderr = proc.communicate()
         if proc.returncode not in (0, -15):
-            print(logs, file=sys.stderr)
-    assert ("execution_metric " in logs) == bool(flags & 1), logs
+            print(stdout, stderr, file=sys.stderr)
+    assert ("execution_metric " in stdout) == bool(flags & 1), stdout
+    assert "execution_metric " not in stderr, stderr
 print("Metrics HTTP listener and four independent switch combinations passed")

@@ -179,15 +179,15 @@ with tempfile.TemporaryDirectory() as directory:
                     assert "searchCoverage" not in metadata
                     assert len(metadata["sources"]) == (0 if skipped or scenario in ("empty", "partial_empty") else 1)
                     if not skipped:
-                        assert f"retrieval_complete={int(not partial)}" in run.stderr, run.stderr
+                        assert f"retrieval_complete={int(not partial)}" in run.stdout, run.stdout
                 if scenario == "legacy_alias":
                     assert model.rounds == 1 and "stage=proposal_unknown_alias" in run.stderr
                 if scenario == "invalid_flag":
                     assert model.rounds == 1 and "knowledge-sources " not in run.stdout
                 if scenario in ("history", "adaptive", "history_search"):
-                    assert "history_pairs_received=1 history_pairs_replayed=1" in run.stderr, run.stderr
+                    assert "history_pairs_received=1 history_pairs_replayed=1" in run.stdout, run.stdout
                 if scenario == "adaptive":
-                    assert "on-demand prompt allocation:" in run.stderr, run.stderr
+                    assert "on-demand prompt allocation:" in run.stdout, run.stdout
                 if scenario.startswith("required_"):
                     assert model.rounds == 0 and "stage=request_validation" in run.stderr
                 if scenario == "too_large":
@@ -203,10 +203,10 @@ with tempfile.TemporaryDirectory() as directory:
                     assert run.stdout.count('"thinking":"Typed mock thinking"') == 2
                     assert "Typed mock thinking" not in run.stderr
                 if expected and calls:
-                    assert model.rounds == (3 if scenario in ("repair_search", "textual_search") else 2) and "M3 grounded answer preparation:" in run.stderr
+                    assert model.rounds == (3 if scenario in ("repair_search", "textual_search") else 2) and "M3 grounded answer preparation:" in run.stdout
                 if scenario in ("arguments", "repair_search"):
                     assert "category=unexpected_field" in run.stderr
-                    assert run.stderr.count("M3 proposal correction scheduled:") == 1
+                    assert run.stdout.count("M3 proposal correction scheduled:") == 1
                     assert "widen scope" not in run.stdout + run.stderr
                     assert model.rounds == (3 if expected else 2)
                 if scenario == "textual_search":
