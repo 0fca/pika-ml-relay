@@ -40,7 +40,7 @@ void initialize_cli(int argc, char const *argv[]) {
       FIO_CLI_PRINT_HEADER("Pika ML relay Config Options"),
       FIO_CLI_STRING("-cfg a mandatory configuration file path"),
       FIO_CLI_STRING("-llog a non-mandatory parameter to change server's log level, defaults to INFO"),
-      FIO_CLI_BOOL("-q a non-mandatory parameter to prevent server from printing out logs at all, defaults to false")
+      FIO_CLI_BOOL("-q a non-mandatory parameter to suppress PMR application console logs, defaults to false")
     );
 
   /* Test and set any default options */
@@ -77,8 +77,7 @@ void initialize_cli(int argc, char const *argv[]) {
   }
 
   if (fio_cli_get("-redis") && strlen(fio_cli_get("-redis"))) {
-    FIO_LOG_INFO("* Initializing Redis connection to %s\n",
-                 fio_cli_get("-redis"));
+    FIO_LOG_INFO("* Initializing Redis connection\n");
     http_url_s info =
         http_url_parse(fio_cli_get("-redis"), strlen(fio_cli_get("-redis")));
     fio_pubsub_engine_s *e =
@@ -92,10 +91,6 @@ void initialize_cli(int argc, char const *argv[]) {
     }
   }
 
-  if(!fio_cli_get_bool("-q"))
-  {
-      fio_cli_set("-q", "true");
-  }
 }
 
 void free_cli(void) { fio_cli_end(); }

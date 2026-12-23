@@ -9,7 +9,6 @@ COPY tests/ptr_smoke.c /app/tests/ptr_smoke.c
 COPY tests/ptr_acceptance.py /app/tests/ptr_acceptance.py
 
 RUN mkdir /app/www
-RUN mkdir -p /app/log
 
 RUN apt-get update
 RUN apt-get -y install make gcc libcurl4-gnutls-dev zlib1g zlib1g-dev build-essential libffi-dev\

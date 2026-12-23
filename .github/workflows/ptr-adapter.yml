@@ -25,5 +25,5 @@ jobs:
             --entrypoint /bin/sh pmr-ptr-ci -ec '
               cp -a /src /tmp/pmr-ci
               cd /tmp/pmr-ci
-              make test/ptr test/plain-request test/execution-structured test/agent-tools test/agent-loop test/execution-metrics test/metrics-http
+              make test/ptr test/plain-request test/execution-structured test/agent-tools test/agent-loop test/execution-metrics test/metrics-http test/console-logging
             '

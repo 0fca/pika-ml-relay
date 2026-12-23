@@ -895,3 +895,15 @@ test/execution-metrics: | create_tree
 test/metrics-http: create_tree $(LIB_OBJS)
 	$(CC) $(CFLAGS) src/execution_metrics.c src/execution_metrics_http.c src/log.c tests/metrics_http.c $(LIB_OBJS) $(LINKER_FLAGS) -o $(TMP_ROOT)/metrics_http_test
 	python3 tests/metrics_http.py $(TMP_ROOT)/metrics_http_test
+
+.PHONY: test/console-logging
+test/console-logging: | create_tree
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror src/log.c tests/console_logging.c -o $(TMP_ROOT)/console_logging_test
+	$(TMP_ROOT)/console_logging_test > $(TMP_ROOT)/console.stdout 2> $(TMP_ROOT)/console.stderr
+	grep -q 'console-info' $(TMP_ROOT)/console.stdout
+	grep -q 'console-warn' $(TMP_ROOT)/console.stderr
+	grep -q 'console-error' $(TMP_ROOT)/console.stderr
+	! grep -Eq 'hidden-debug|console-warn|console-error' $(TMP_ROOT)/console.stdout
+	! grep -Eq 'hidden-debug|console-info' $(TMP_ROOT)/console.stderr
+	$(TMP_ROOT)/console_logging_test quiet > $(TMP_ROOT)/console.stdout 2> $(TMP_ROOT)/console.stderr
+	test ! -s $(TMP_ROOT)/console.stdout && test ! -s $(TMP_ROOT)/console.stderr

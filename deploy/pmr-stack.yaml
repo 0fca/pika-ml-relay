@@ -87,14 +87,13 @@ services:
         aliases:
           - pmr
       ptr_internal: {}
-    volumes:
-      - pmr_logs:/app/log
-      # Do not mount tools or Python script directories in PMR.
+    # Use the existing Docker logging driver; no application log volume.
+    # Do not mount tools or Python script directories in PMR.
     # No published ports by default. If Chat API cannot join pmr_app, plan a
     # restricted ingress separately; do not expose this service publicly.
     deploy:
       replicas: 1
-      # Optional: pin to the existing node if using node-local data/logs.
+      # Optional: pin to the existing node if using node-local data.
       # PMR does not need the ptr_sandbox label (only PTR requires it).
       # placement:
       #   constraints:
@@ -148,6 +147,3 @@ secrets:
   pmr_ptr_key:
     external: true
 
-volumes:
-  pmr_logs:
-    driver: local
