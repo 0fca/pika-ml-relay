@@ -50,6 +50,42 @@ with tempfile.TemporaryDirectory() as directory:
             assert b"ng1.opaque" not in wire and b"_knowledgeRequest" not in wire and b"_knowledgeRoute" not in wire
             q = json.loads(wire)
             self.server.rounds += 1
+            if self.server.scenario.startswith("mixed_"):
+                scenario = self.server.scenario
+                assert q["think"] is False and q["stream"] is True
+                assert "_agenticAction" not in q and "actionScope" not in q
+                assert len(wire) + 512 + q["options"]["num_predict"] <= 8192
+                names = [tool["function"]["name"] for tool in q.get("tools", [])]
+                expected_names = ["note_create_v1"] if scenario == "mixed_no_retrieval" or self.server.rounds > 1 else ["knowledge_search", "note_create_v1"]
+                assert names == expected_names, (scenario, names)
+                assert "Native proposal policy" in q["messages"][0]["content"]
+                action = {"id":"action-1","function":{"name":"note_create_v1","arguments":{"title":"Synthetic fixture","content":"Synthetic body"}}}
+                msg = {"role":"assistant","content":"","tool_calls":[action]}
+                reason = "stop"
+                if scenario in ("mixed_search", "mixed_duplicate_id") and self.server.rounds == 1:
+                    msg["tool_calls"] = [{"id":"search-1","function":{"name":"knowledge_search","arguments":{}}}]
+                elif scenario in ("mixed_search", "mixed_duplicate_id"):
+                    assert provider.calls == 1
+                    assert "test333" in q["messages"][-1]["content"]
+                    if scenario == "mixed_duplicate_id":
+                        action["id"] = "search-1"
+                elif scenario == "mixed_answer":
+                    msg = {"role":"assistant","content":"Ordinary answer"}
+                elif scenario == "mixed_extra":
+                    action["function"]["arguments"]["bucketId"] = "untrusted"
+                elif scenario == "mixed_prose":
+                    msg["content"] = "Unvalidated prose"
+                elif scenario == "mixed_multiple":
+                    msg["tool_calls"].append({"function":{"name":"knowledge_search","arguments":{}}})
+                elif scenario == "mixed_text":
+                    msg = {"role":"assistant","content":json.dumps(action)}
+                elif scenario == "mixed_thinking":
+                    msg["thinking"] = "unexpected"
+                elif scenario == "mixed_unknown_field":
+                    msg["approval"] = True
+                elif scenario == "mixed_length":
+                    reason = "length"
+                return send(self, {"message":msg,"done":True,"done_reason":reason,"eval_count":8})
             assert q["think"] is (self.server.scenario == "thinking")
             assert len(wire) + 512 + q["options"]["num_predict"] <= 8192
             if self.server.rounds == 1:
@@ -213,6 +249,39 @@ with tempfile.TemporaryDirectory() as directory:
                     assert "M3 textual tool output rejected" in run.stderr
                     assert "fabricated-search-sentinel" not in run.stdout + run.stderr
                 print(scenario, "passed")
+            # Mixed native proposal: no target is present in this fixture.
+            for scenario, expected, searches, proposals in (
+                ("mixed_no_retrieval",True,0,1), ("mixed_direct",True,0,1), ("mixed_answer",True,0,0),
+                ("mixed_search",True,1,1), ("mixed_duplicate_id",False,1,0),
+                ("mixed_extra",False,0,0), ("mixed_prose",False,0,0),
+                ("mixed_multiple",False,0,0), ("mixed_text",False,0,0),
+                ("mixed_thinking",False,0,0), ("mixed_unknown_field",False,0,0),
+                ("mixed_length",False,0,0), ("mixed_gate_off",False,0,0)):
+                provider.scenario = model.scenario = scenario
+                provider.calls = model.rounds = 0
+                env = {**os.environ,"PMR_TEST_DEFERRED":"1","PMR_TEST_AGENTIC_ACTION":"1",
+                       "PMR_ACTION_PROPOSALS_ENABLED":"1","PMR_AGENTIC_ACTION_PROPOSALS_ENABLED":
+                           "0" if scenario == "mixed_gate_off" else "1",
+                       "PMR_PTR_ENABLED":"false","PMR_PROVIDER_NOTE_URL":f"https://localhost:{provider.server_port}/evidence",
+                       "PMR_PROVIDER_CA_FILE":str(p / "cert.pem"),
+                       "PMR_TEST_OLLAMA_URL":f"http://127.0.0.1:{model.server_port}/api/chat"}
+                if scenario == "mixed_no_retrieval": env["PMR_TEST_ACTION_DIRECT"] = "1"
+                run = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=15, env=env)
+                assert (run.returncode == 0) == expected, (scenario, run.stdout, run.stderr)
+                assert provider.calls == searches
+                if scenario == "mixed_gate_off": assert model.rounds == 0
+                events = [(line.split(" ",1)[0],json.loads(line.split(" ",1)[1])) for line in run.stdout.splitlines()
+                          if line.startswith(("knowledge-sources ","action-proposal ","usermessage-chk "))]
+                assert sum(name=="action-proposal" for name,_ in events) == proposals, (scenario,events)
+                assert sum(name=="usermessage-chk" for name,_ in events) == int(expected)
+                assert "Synthetic fixture" not in run.stderr and "Synthetic body" not in run.stderr
+                assert "tool-status " not in run.stdout and "execution-receipt " not in run.stdout
+                if proposals:
+                    assert [name for name,_ in events] == ["knowledge-sources","action-proposal","usermessage-chk"]
+                    assert events[1][1] == {"actionId":"note.create.v1","arguments":{"title":"Synthetic fixture","content":"Synthetic body"}}
+                    assert events[2][1]["message"] == {"role":"assistant","content":""}
+                    assert events[2][1]["done_reason"] == "action_proposal" and events[2][1]["done"] is True
+                print(scenario,"passed")
             # Required retrieval enters the same eager provider path used by
             # production execution_prepare, never a model-selected tool loop.
             for scenario, extra, expected, calls in (

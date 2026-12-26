@@ -877,7 +877,7 @@ test/plain-request: | create_tree
 
 .PHONY: test/agent-tools
 test/agent-tools: | create_tree
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/agent_tools.c src/agent_round.c src/agent_budget.c src/execution_metrics.c tests/agent_tools.c -Wl,--gc-sections -ljson-c -o $(TMP_ROOT)/agent_tools_test
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections src/agent_tools.c src/action_proposals.c src/agent_round.c src/agent_budget.c src/execution_metrics.c tests/agent_tools.c -Wl,--gc-sections -ljson-c -o $(TMP_ROOT)/agent_tools_test
 	$(TMP_ROOT)/agent_tools_test
 
 .PHONY: test/agent-loop

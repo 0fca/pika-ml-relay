@@ -49,7 +49,7 @@ int main(void)
     em_begin(em_now());
     const char *failure_code = NULL;
     bool ok = false;
-    if (getenv("PMR_TEST_DEFERRED")) {
+    if (getenv("PMR_TEST_DEFERRED") || getenv("PMR_TEST_AGENTIC_ACTION")) {
         const char *body =
             "{\"version\":1,\"model\":\"mock\",\"systemPrompt\":\"Test\",\"question\":\"What is the login?\","
             "\"history\":[],\"workspaceHistory\":true,\"responseProfile\":\"balanced\",\"think\":false,\"retrievalMode\":\"onDemand\","
@@ -57,6 +57,15 @@ int main(void)
             "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":4096,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60}}";
         long left = 0; bool structured = false, tools = false; size_t sources = 0;
         json_object *root = json_tokener_parse(body);
+        if (getenv("PMR_TEST_AGENTIC_ACTION")) {
+            json_object_object_add(root, "actionScope",
+                json_tokener_parse("{\"mode\":\"agentic\",\"capabilities\":[\"note.create.v1\"]}"));
+            if (getenv("PMR_TEST_ACTION_DIRECT")) {
+                json_object_object_del(root, "retrievalMode");
+                json_object_object_add(root, "knowledgeSources", json_object_new_array());
+                json_object_object_add(root, "question", json_object_new_string("Create a Note with the result."));
+            }
+        }
         if (getenv("PMR_TEST_THINKING"))
             json_object_object_add(root, "think", json_object_new_boolean(true));
         const char *profile = getenv("PMR_TEST_PROFILE");

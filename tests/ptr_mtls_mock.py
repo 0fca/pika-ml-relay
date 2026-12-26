@@ -375,6 +375,18 @@ def main():
                             message = {"role": "assistant", "content": 'Verified answer referring to "ptr_tool_1" in prose.'}
                         elif self.server.scenario == "repair_answer" and self.server.rounds == 2:
                             message = {"role": "assistant", "content": "Unverified answer"}
+                        elif self.server.scenario == "mixed_ptr_action":
+                            names = [item["function"]["name"] for item in q["tools"]]
+                            assert names == ["ptr_tool_1","ptr_tool_2","note_create_v1"]
+                            assert "_agenticAction" not in q and "_ptrScope" not in q
+                            if self.server.rounds == 1:
+                                message = {"role":"assistant","content":"","tool_calls":[{"id":"read-1","function":tool}]}
+                            else:
+                                assert server.executions == 1
+                                assert q["messages"][-1]["role"] == "tool"
+                                assert json.loads(q["messages"][-1]["content"])["codePoints"] == 3
+                                message = {"role":"assistant","content":"","tool_calls":[{"id":"action-1","function":{
+                                    "name":"note_create_v1","arguments":{"title":"Count","content":"3 code points"}}}]}
                         elif self.server.scenario == "direct":
                             message = {"role": "assistant", "content": "Verified answer"}
                         elif self.server.rounds == 1 or (self.server.scenario in repair_cases + ("text_leak_repair",) and self.server.rounds == 2) or self.server.scenario in ("limit", "duplicate_id") or (self.server.scenario == "multi" and self.server.rounds == 2):
@@ -469,7 +481,7 @@ def main():
                         ("think_prefix", True, 1), ("think_close", True, 1), ("think_unclosed", False, 1),
                         ("id", True, 1), ("invalid_id", False, 0), ("duplicate_id", False, 1),
                         ("thinking", True, 1), ("thinking_truncated", False, 0), ("unexpected_thinking", False, 0),
-                        ("truncated", False, 0), ("direct", True, 0), ("budget_2048", False, 1),
+                        ("truncated", False, 0), ("direct", True, 0), ("mixed_ptr_action", True, 1), ("budget_2048", False, 1),
                         ("budget_4096", True, 1), ("missing_count", False, 0), ("invalid_count", False, 0),
                         ("number_only", True, 1), ("number_with_evidence", True, 1), ("sentence", True, 1),
                         ("cancel_after_tool", False, 1), ("timeout", False, 0),
@@ -502,6 +514,9 @@ def main():
                                   "PMR_PROVIDER_CLIENT_CERT":str(p / "client.crt"),
                                   "PMR_PROVIDER_CLIENT_KEY":str(p / "client.key")} if scenario.startswith(("agentic_", "required_")) else {}) |
                                 ({"PMR_TEST_REQUIRED":"1"} if scenario.startswith("required_") else {}) |
+                                ({"PMR_TEST_AGENTIC_ACTION":"1","PMR_TEST_ACTION_DIRECT":"1","PMR_TEST_DEFERRED_PTR":"1",
+                                  "PMR_ACTION_PROPOSALS_ENABLED":"1","PMR_AGENTIC_ACTION_PROPOSALS_ENABLED":"1"}
+                                 if scenario == "mixed_ptr_action" else {}) |
                                 ({"PMR_TEST_DIRECT_HISTORY":"1"} if server.history_case else {}) |
                                 ({"PMR_TEST_MEMORY":"1"} if scenario.startswith("required_memory") else {}) |
                                 ({"PMR_TEST_MEMORY_SCHEMA":"1"} if scenario == "required_memory_schema" else {}) |
@@ -528,6 +543,14 @@ def main():
                         assert (proc.returncode == 0) == expected, (scenario, proc.stdout, proc.stderr)
                         assert server.executions == calls, (scenario, server.executions)
                         assert ('"done":true' in proc.stdout) == expected, (scenario, proc.stdout)
+                        if scenario == "mixed_ptr_action":
+                            assert ollama.rounds == 2 and server.evidence_calls == 0
+                            assert proc.stdout.count("action-proposal ") == 1
+                            assert proc.stdout.count('"done_reason":"action_proposal"') == 1
+                            assert proc.stdout.count('"status":"completed"') == 1
+                            assert "3 code points" not in proc.stderr
+                            print(scenario,"passed")
+                            continue
                         if scenario.startswith("required_"):
                             assert "manual-answer-sentinel" not in proc.stdout + proc.stderr
                             if scenario == "required_memory_stale":
