@@ -12,7 +12,7 @@ struct agent_round {
     char line[RECORD_LIMIT + 1];
     char content[TEXT_LIMIT + 1];
     size_t line_length, content_length, thinking_length, wire_length;
-    bool thinking_enabled, failed, done;
+    bool thinking_enabled, failed, done, closed_message;
     agent_round_thinking sink;
     void *context;
     json_object *calls, *terminal;
@@ -39,6 +39,11 @@ agent_round *agent_round_new(bool thinking_enabled, agent_round_thinking sink, v
         round->context = context;
     }
     return round;
+}
+
+void agent_round_require_closed_message(agent_round *round)
+{
+    if (round) round->closed_message = true;
 }
 
 static bool append_content(agent_round *round, json_object *message)
@@ -88,6 +93,13 @@ static bool record(agent_round *round)
         !field(message, "tools", &ignored) && field(root, "done", &done) &&
         json_object_is_type(done, json_type_boolean) &&
         collect_proposal(round, message) && append_content(round, message);
+    if (ok && round->closed_message) {
+        json_object_object_foreach(message, key, value) {
+            (void)value;
+            if (strcmp(key, "role") && strcmp(key, "content") &&
+                strcmp(key, "thinking") && strcmp(key, "tool_calls")) ok = false;
+        }
+    }
     if (ok && json_object_get_boolean(done)) {
         round->terminal = json_object_get(root);
         round->done = true;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "main.h"
 #include "agent_tools.h"
+#include "action_proposals.h"
 #include "agent_round.h"
 #include "agent_budget.h"
 #include "execution.h"
@@ -303,6 +304,31 @@ static json_object *schemas(json_object *selected)
         json_object_array_add(tools, tool);
     }
     return tools;
+}
+
+/* Built-in actions are never catalog entries. In particular a discovered PTR
+ * definition cannot supply a native business alias or reach an action handler. */
+static json_object *round_schemas(json_object *selected, bool action)
+{
+    json_object *tools = schemas(selected);
+    if (!action) return tools;
+    json_object *native = action_native_schema();
+    if (!native || !tools || json_object_array_length(native) != 1) {
+        json_object_put(native);
+        json_object_put(tools);
+        return NULL;
+    }
+    json_object_array_add(tools, json_object_get(json_object_array_get_idx(native, 0)));
+    json_object_put(native);
+    return tools;
+}
+static bool native_action_call(json_object *response)
+{
+    json_object *calls = field(field(response, "message"), "tool_calls");
+    if (!json_object_is_type(calls, json_type_array)) return false;
+    for (size_t i = 0; i < json_object_array_length(calls); ++i)
+        if (equals(field(field(json_object_array_get_idx(calls, i), "function"), "name"), PMR_ACTION_ALIAS)) return true;
+    return false;
 }
 
 /* json-c validates syntax first. Walk the valid JSON lexemes to reject
@@ -630,7 +656,7 @@ static int progress(void *arg, curl_off_t a, curl_off_t b, curl_off_t c, curl_of
     return atomic_load(&turn->cancelled);
 }
 
-static json_object *infer(json_object *request, turn_state *turn, int64_t deadline, em_outcome *outcome)
+static json_object *infer(json_object *request, turn_state *turn, int64_t deadline, em_outcome *outcome, bool agentic_action)
 {
     int64_t now = ptr_mono_ms();
     *outcome = EM_FAILED;
@@ -639,6 +665,7 @@ static json_object *infer(json_object *request, turn_state *turn, int64_t deadli
     CURL *curl = curl_easy_init();
     bool thinking = json_object_get_boolean(field(request, "think"));
     round_transfer buffer = {.curl = curl, .round = agent_round_new(thinking, emit_thinking, turn)};
+    if (agentic_action) agent_round_require_closed_message(buffer.round);
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
     json_object *result = NULL;
     if (!buffer.round || !curl || !headers) goto cleanup;
@@ -1025,10 +1052,18 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     json_object_object_del(request, "_knowledgeRequest");
     reason = "ptr_config";
     bool has_ptr = field(request, "_ptrScope") != NULL;
+    bool agentic_action = has(request, "_agenticAction");
+    if (agentic_action && (!action_agentic_enabled() ||
+        !json_object_is_type(field(request, "_agenticAction"), json_type_boolean) ||
+        !json_object_get_boolean(field(request, "_agenticAction")) ||
+        !json_object_is_type(field(request, "think"), json_type_boolean) ||
+        json_object_get_boolean(field(request, "think")))) goto cleanup;
+    json_object_object_del(request, "_agenticAction");
     json_object *requirement = field(request, "_requireToolExecution");
     if (has(request, "_requireToolExecution") &&
         (!json_object_is_type(requirement, json_type_boolean) || !json_object_get_boolean(requirement) || !has_ptr)) goto cleanup;
     required = requirement != NULL;
+    if (required && agentic_action) goto cleanup;
     bool capture_memory = has(request, "_executionMemory");
     if (capture_memory && !agent_tool_memory_valid(field(request, "_executionMemory"), field(request, "_ptrScope"))) goto cleanup;
     memory = json_object_get(field(request, "_executionMemory"));
@@ -1043,7 +1078,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             log_warn("M3 PTR configuration rejected: status=%s", ptr_status_name(config_status));
             goto cleanup;
         }
-    } else if (!knowledge) goto cleanup;
+    } else if (!knowledge && !agentic_action) goto cleanup;
     reason = "correlation_id";
     if (!uuid(correlation)) goto cleanup;
     em_correlation(correlation);
@@ -1065,6 +1100,8 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         if (!required) {
             knowledge_entry = json_tokener_parse("{\"description\":\"Search the authorized notes or documents and answer the factual question directly. Use for looking up information, values, names or versions, even if the answer contains numbers. No computation after search. No arguments.\",\"inputSchema\":{}}");
             if (!knowledge_entry) goto stop;
+            if (agentic_action) json_object_object_add(knowledge_entry, "description", json_object_new_string(
+                "Search authorized notes or documents for facts needed for the latest request; then answer or propose a Note for review only if explicitly requested. No arguments."));
             json_object_object_add(knowledge_entry, "_knowledgeRoute", json_object_new_string("search"));
             json_object_array_add(selected, json_object_get(knowledge_entry));
         }
@@ -1079,7 +1116,9 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
     if (capture_memory) mapped_memory = planner_memory(memory, selected);
     json_object_object_del(request, "_ptrScope");
     json_object_object_add(request, "stream", json_object_new_boolean(true));
-    json_object_object_add(request, "tools", schemas(selected));
+    json_object *initial_schemas = round_schemas(selected, agentic_action);
+    if (!initial_schemas) goto stop;
+    json_object_object_add(request, "tools", initial_schemas);
 
     for (int calls = 0; calls <= AGENT_TOOL_MAX_CALLS;) {
         reason = "output_budget_exhausted";
@@ -1193,7 +1232,7 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         int before = remaining;
         int64_t round_start = em_now();
         em_outcome exchange;
-        response = infer(request, &turn, deadline, &exchange);
+        response = infer(request, &turn, deadline, &exchange, agentic_action);
         /* Correction text is server-owned and applies only to that one inference.
            Never retain the rejected call or its arguments in the message history. */
         if (correction_system) {
@@ -1235,6 +1274,39 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
         reason = "model_eval_count";
         if (!charged) break;
         evaluated += used;
+        /* Demultiplex a native action before PTR proposal validation/dispatch.
+         * Use the same exact isolated validator and terminal wire projection.
+         * Never pass a business action to invoke(), append_call(), or receipts. */
+        if (native_action_call(response)) {
+            reason = "native_action_not_authorized";
+            if (!agentic_action || required || planning || correcting ||
+                calls >= AGENT_TOOL_MAX_CALLS || !has(request, "tools") ||
+                atomic_load(&turn.cancelled) || ptr_mono_ms() >= deadline) break;
+            reason = "native_action_invalid";
+            json_object *event = action_proposal_result(response, round_limit);
+            if (!event) break;
+            json_object *call = json_object_array_get_idx(field(field(response, "message"), "tool_calls"), 0);
+            const char *id = string(field(call, "id"));
+            if (model_id_used(messages, id) || (id && equals(search_call_id, id))) {
+                json_object_put(event);
+                reason = "native_action_duplicate_id";
+                break;
+            }
+            if (knowledge && !retrieval_done) {
+                json_object *metadata = json_tokener_parse("{\"sources\":[],\"retrievalComplete\":false,\"retrievalAttempted\":false}");
+                bool sent = emit(&turn, "knowledge-sources", metadata);
+                json_object_put(metadata);
+                if (!sent) { json_object_put(event); break; }
+                em_observe(EM_EVIDENCE, EM_TURN, EM_NOT_REQUESTED, 0);
+            }
+            json_object *terminal = json_tokener_parse("{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"action_proposal\"}");
+            json_object_object_add(terminal, "eval_count", json_object_new_int(evaluated));
+            reason = "native_action_event";
+            ok = ptr_mono_ms() < deadline && emit(&turn, "action-proposal", event) && emit(&turn, "usermessage-chk", terminal);
+            json_object_put(event);
+            json_object_put(terminal);
+            break;
+        }
         json_object *entry = NULL, *args = NULL;
         char alias[AGENT_TOOL_ALIAS_SIZE] = {0};
         json_object_put(planned);
@@ -1291,6 +1363,11 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             const char *ignored = NULL;
             const char *content = string(field(field(response, "message"), "content"));
             const char *answer = answer_without_think_prefix(content, &ignored);
+            if (agentic_action && answer && strstr(answer, "\"" PMR_ACTION_ALIAS "\"") &&
+                (strstr(answer, "\"arguments\"") || strstr(answer, "\"parameters\""))) {
+                reason = "model_textual_action";
+                break;
+            }
             int match = textual_tool_schema(answer, selected, alias);
             if (match) {
                 reason = "model_textual_tool_schema";
@@ -1443,12 +1520,18 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
                 calls + 1 < AGENT_TOOL_MAX_CALLS;
             if (!tools_available)
                 json_object_array_del_idx(selected, 0, json_object_array_length(selected));
-            if (tools_available && !planning) json_object_object_add(request, "tools", schemas(selected));
-            else json_object_object_del(request, "tools");
+            bool action_available = agentic_action && calls + 1 < AGENT_TOOL_MAX_CALLS;
+            if ((tools_available || action_available) && !planning) {
+                json_object *next_schemas = round_schemas(selected, action_available);
+                if (!next_schemas) { json_object_put(evidence); break; }
+                json_object_object_add(request, "tools", next_schemas);
+            } else json_object_object_del(request, "tools");
             reason = "grounded_request";
             bool grounded = ground_request(messages, current_user_index, knowledge, evidence, tools_available);
             json_object_put(evidence);
-            if (!grounded) break;
+            if (!grounded || (action_available && !extend_system(messages,
+                action_agentic_policy(), "\nThe advertised native Note proposal remains available after search; "
+                    "this is the sole exception to any earlier no-further-tools answer policy."))) break;
             log_info("M3 grounded answer preparation: correlation=%s route=%s remaining_tools=%zu", correlation,
                 compute_after_search ? "search_then_compute" : "search_only",
                 tools_available ? json_object_array_length(selected) : 0);
@@ -1516,6 +1599,12 @@ bool agent_tools_run(const char *prepared, http_sse_s *sse, long remaining_ms, c
             json_object *system = execution_workspace_result_system(knowledge, retrieval_done, tools_available);
             if (!system) { json_object_put(result); reason = "tool_result_policy"; break; }
             json_object_array_put_idx(messages, 0, system);
+            if (agentic_action && calls + 1 < AGENT_TOOL_MAX_CALLS &&
+                !extend_system(messages, action_agentic_policy(), "")) {
+                json_object_put(result);
+                reason = "native_action_policy";
+                break;
+            }
         }
         bool sent = tool_event(&turn, entry, dispatched, "completed", result);
         if (sent && capture_memory) sent = receipt_event(&turn, entry, dispatched, args);

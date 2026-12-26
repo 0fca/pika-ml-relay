@@ -319,13 +319,17 @@ static bool validate(json_object *root)
         (json_object_array_length(history) || field(root, "conversationContext") || tool_scope ||
          memory || flag(required, true) || !flag(field(root, "think"), false))) return false;
     json_object *action_scope = NULL, *conflict = NULL;
-    if (json_object_object_get_ex(root, "actionScope", &action_scope) &&
-        (!action_proposals_enabled() || !action_scope_valid(action_scope) ||
-         !flag(workspace_history, true) || !flag(field(root, "think"), false) ||
-         json_object_object_get_ex(root, "toolScope", &conflict) ||
-         json_object_object_get_ex(root, "retrievalMode", &conflict) ||
-         json_object_object_get_ex(root, "executionMemory", &conflict) ||
-         flag(required, true))) return false;
+    if (json_object_object_get_ex(root, "actionScope", &action_scope)) {
+        if (!action_proposals_enabled() || !flag(workspace_history, true) ||
+            !flag(field(root, "think"), false) || flag(required, true)) return false;
+        if (action_scope_valid(action_scope)) {
+            if (json_object_object_get_ex(root, "toolScope", &conflict) ||
+                json_object_object_get_ex(root, "retrievalMode", &conflict) ||
+                json_object_object_get_ex(root, "executionMemory", &conflict)) return false;
+        } else if (!action_agentic_enabled() || !action_agentic_scope_valid(action_scope) ||
+                   (json_object_object_get_ex(root, "retrievalMode", &conflict) &&
+                    (!retrieval_mode || strcmp(str(retrieval_mode, 1, 32), "onDemand")))) return false;
+    }
     if (workspace_history && !json_object_is_type(workspace_history, json_type_boolean)) return false;
     if (json_object_array_length(history) && json_object_array_length(sources) &&
         !flag(workspace_history, true)) return false;
@@ -756,6 +760,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     *action_mode = false;
     if (!root || !validate(root)) goto cleanup;
     *action_mode = action_scope_valid(field(root, "actionScope"));
+    bool agentic_action = action_agentic_scope_valid(field(root, "actionScope"));
     json_object *limits = field(root, "limits"), *sources = field(root, "knowledgeSources"), *history = field(root, "history");
     const char *mode = str(field(root, "retrievalMode"), 1, 32);
     bool fresh = mode && !strcmp(mode, "required");
@@ -777,7 +782,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
     history_pairs = json_object_array_length(history) / 2;
     const response_profile *profile = select_response_profile(root);
     bool has_ptr_scope = agent_tool_scope_valid(field(root, "toolScope"));
-    *tool_mode = deferred || has_ptr_scope;
+    *tool_mode = deferred || has_ptr_scope || agentic_action;
     /* The configured tool-turn limit is shared by all reasoning and answer rounds. */
     if (!*tool_mode && !*action_mode) predict = effective_output_limit(profile, predict);
     bool replay = flag(field(root, "workspaceHistory"), true) && json_object_array_length(history) > 0;
@@ -790,7 +795,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
         schema_bytes = encoded_bytes(schema);
         json_object_put(schema);
     }
-    if (*action_mode) {
+    if (*action_mode || agentic_action) {
         json_object *schema = action_native_schema();
         if (!schema) goto cleanup;
         schema_bytes += encoded_bytes(schema) + 128;
@@ -854,6 +859,17 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
         system = message("system", joined);
         free(joined);
         if (!system) goto cleanup;
+    }
+    if (agentic_action) {
+        const char *existing = str(field(system, "content"), 1, 65536);
+        const char *policy = action_agentic_policy();
+        if (!existing) goto cleanup;
+        size_t n = strlen(existing) + strlen(policy) + 1;
+        char *joined = malloc(n);
+        if (!joined) goto cleanup;
+        snprintf(joined, n, "%s%s", existing, policy);
+        json_object_object_add(system, "content", json_object_new_string(joined));
+        free(joined);
     }
     if (replay && !post_retrieval) {
         const char *existing = str(field(system, "content"), 1, 65536);
@@ -1028,6 +1044,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
         if (!schema) goto cleanup;
         json_object_object_add(out, "tools", schema);
     }
+    if (agentic_action) json_object_object_add(out, "_agenticAction", json_object_new_boolean(true));
     if (agent_tool_scope_valid(field(root, "toolScope")))
         json_object_object_add(out, "_ptrScope", json_object_get(field(root, "toolScope")));
     if (field(root, "executionMemory"))

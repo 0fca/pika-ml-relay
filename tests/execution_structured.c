@@ -165,6 +165,25 @@ static void test_action_proposal_contract(void)
         snprintf(body, sizeof(body), "%s,\"actionScope\":%s}", base, invalid_scopes[i]);
         check(!execution_validate(body, strlen(body)), "reject unknown action or mode");
     }
+    const char *agentic = ",\"actionScope\":{\"mode\":\"agentic\",\"capabilities\":[\"note.create.v1\"]}";
+    check(unsetenv("PMR_AGENTIC_ACTION_PROPOSALS_ENABLED") == 0, "agentic off by default");
+    snprintf(body, sizeof(body), "%s%s}", base, agentic);
+    check(!execution_validate(body, strlen(body)), "legacy proposal flag alone does not enable mixed scope");
+    check(setenv("PMR_AGENTIC_ACTION_PROPOSALS_ENABLED", "1", 1) == 0, "enable agentic test");
+    check(execution_validate(body, strlen(body)), "mixed scope permitted with both flags");
+    prepared = execution_prepare(body, strlen(body), NULL, &remaining, &structured, &sources, &tools, &action);
+    check(prepared && tools && !action && !structured &&
+        strstr(prepared, "\"_agenticAction\":true") && !strstr(prepared, "\"actionScope\""),
+        "mixed scope routes to shared bounded agent loop, not isolated proposal-only relay");
+    free(prepared);
+    snprintf(body, sizeof(body), "%s%s,\"requireToolExecution\":true}", base, agentic);
+    check(!execution_validate(body, strlen(body)), "no native proposal in required tool mode");
+    snprintf(body, sizeof(body), "%s%s,\"retrievalMode\":\"required\"}", base, agentic);
+    check(!execution_validate(body, strlen(body)), "no native proposal in required RAG mode");
+    snprintf(body, sizeof(body), "%s%s}", base, agentic);
+    check(unsetenv("PMR_ACTION_PROPOSALS_ENABLED") == 0, "master gate off");
+    check(!execution_validate(body, strlen(body)), "mixed scope also requires legacy master gate");
+    check(unsetenv("PMR_AGENTIC_ACTION_PROPOSALS_ENABLED") == 0, "restore mixed default");
     check(unsetenv("PMR_ACTION_PROPOSALS_ENABLED") == 0, "restore default");
     snprintf(body, sizeof(body), "%s}", base);
     check(execution_validate(body, strlen(body)), "legacy request unchanged when disabled");

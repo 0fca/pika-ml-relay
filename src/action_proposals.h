@@ -9,6 +9,9 @@
 
 bool action_proposals_enabled(void);
 bool action_scope_valid(json_object *scope);
+bool action_agentic_enabled(void);
+bool action_agentic_scope_valid(json_object *scope);
+const char *action_agentic_policy(void);
 /* Owned native Ollama definitions; no scope, credentials, or endpoint. */
 json_object *action_native_schema(void);
 /* Owned wire event; NULL for any malformed, incomplete or non-native proposal.
