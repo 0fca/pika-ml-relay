@@ -19,6 +19,26 @@ with tempfile.TemporaryDirectory() as directory:
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.headers["Authorization"] == "Bearer lg1.opaque":
+                evidence = {"source": "fixture", "title": "Synthetic document", "text": "The login is test333.",
+                            "resourceId": "00000000-0000-0000-0000-000000000003",
+                            "dependencyId": "00000000-0000-0000-0000-000000000004", "locator": "page 1"}
+                if request["question"] == "Invalid dependency":
+                    evidence["dependencyId"] = "invalid"
+                elif request["question"] == "Wrong resource":
+                    evidence["resourceId"] = "00000000-0000-0000-0000-000000000099"
+                elif request["question"] == "Missing locator":
+                    del evidence["locator"]
+                elif request["question"] == "Legacy":
+                    del evidence["dependencyId"]
+                    del evidence["locator"]
+                data = json.dumps({"evidence": [evidence], "retrievalComplete": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             assert self.headers["Authorization"] == "Bearer ng1.opaque"
             if request["question"] == "What is the login?":
                 data = json.dumps({"evidence": [{"source": "fixture", "title": "Synthetic note",

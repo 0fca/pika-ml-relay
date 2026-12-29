@@ -74,10 +74,17 @@ static void test_conversation_contract(void)
     check(!execution_validate(body, strlen(body)), "context over byte cap rejected");
 }
 /* Minimal SSE sink for an execution-preparation integration test. */
+static char knowledge_metadata[16384];
 #undef http_sse_write
 int http_sse_write(http_sse_s *sse, struct http_sse_write_args args)
 {
-    (void)sse; (void)args; return 0;
+    (void)sse;
+    if (args.event.len == 17 && !memcmp(args.event.data, "knowledge-sources", 17)) {
+        check(args.data.len < sizeof(knowledge_metadata), "bounded metadata");
+        memcpy(knowledge_metadata, args.data.data, args.data.len);
+        knowledge_metadata[args.data.len] = 0;
+    }
+    return 0;
 }
 intptr_t http_sse2uuid(http_sse_s *sse) { (void)sse; return 1; }
 
@@ -119,6 +126,32 @@ static void test_workspace_preparation(const char *url)
     json_object_put(out); json_object_put(req); free(prepared);
 }
 
+static void test_library_provenance(const char *url)
+{
+    check(setenv("PMR_PROVIDER_LIBRARY_URL", url, 1) == 0, "library provider");
+    const char *base =
+        "{\"version\":1,\"model\":\"mock\",\"systemPrompt\":\"\",\"question\":\"What is the login?\","
+        "\"history\":[],\"knowledgeSources\":[{\"provider\":\"library\",\"scope\":{\"resourceIds\":[\"00000000-0000-0000-0000-000000000003\"]},\"accessToken\":\"lg1.opaque\"}],"
+        "\"limits\":{\"contextTokens\":8192,\"maxOutputTokens\":512,\"maxHistoryTokens\":8192,\"maxEvidenceBytes\":4096,\"timeoutSeconds\":180,\"retrievalTimeoutSeconds\":60},\"think\":false}";
+    json_object *request = json_tokener_parse(base);
+    const char *queries[] = {"What is the login?", "Legacy", "Invalid dependency", "Wrong resource", "Missing locator"};
+    for (size_t i = 0; i < sizeof(queries)/sizeof(queries[0]); i++) {
+        knowledge_metadata[0] = 0;
+        json_object_object_add(request, "question", json_object_new_string(queries[i]));
+        const char *encoded = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
+        long remaining = 0; bool structured = false, tools = false, action = false; size_t sources = 0;
+        char *prepared = execution_prepare(encoded, strlen(encoded), NULL, &remaining, &structured, &sources, &tools, &action);
+        if (i < 2) {
+            check(prepared && sources == 1, "Library preparation succeeds");
+            check(!strstr(prepared, "dependencyId") && !strstr(prepared, "00000000-0000-0000-0000-000000000004") &&
+                !strstr(prepared, "lg1.opaque") && !strstr(prepared, "locator"), "provenance and credentials never enter model");
+            check((strstr(knowledge_metadata, "dependencyId") != NULL) == (i == 0), "optional Library dependency in metadata");
+            check((strstr(knowledge_metadata, "page 1") != NULL) == (i == 0), "optional Library locator in metadata");
+        } else check(!prepared, "invalid Library provenance fails closed");
+        free(prepared);
+    }
+    json_object_put(request);
+}
 static void test_action_proposal_contract(void)
 {
     const char *base =
@@ -229,7 +262,7 @@ int main(void)
     test_native_action_response();
     test_conversation_contract();
     const char *url = getenv("PMR_TEST_PROVIDER_URL");
-    if (url) test_workspace_preparation(url);
+    if (url) { test_workspace_preparation(url); test_library_provenance(url); }
     char *out = run("{\"status\":\"found\",\"answer\":\"Yes.\",\"sourceIds\":[\"S1\"]}", "stop", 2);
     check(out != NULL, "valid found");
     json_object *root = json_tokener_parse(out), *msg = NULL, *content = NULL, *eval = NULL;
