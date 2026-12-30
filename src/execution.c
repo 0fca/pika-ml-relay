@@ -611,18 +611,35 @@ static size_t add_conversation_context(json_object *data, json_object *questions
     }
     return 0;
 }
-static bool valid_result(json_object *result)
+static bool valid_result(json_object *result, const provider_kind *provider, json_object *invocation)
 {
-    if (!SHAPE(result, "evidence", "retrievalComplete")) return false;
+    if (!provider || !SHAPE(result, "evidence", "retrievalComplete")) return false;
     json_object *arr = field(result, "evidence"), *complete = field(result, "retrievalComplete");
     if (!arr || !json_object_is_type(arr, json_type_array) || json_object_array_length(arr) > MAX_PASSAGES ||
         (!flag(complete, true) && !flag(complete, false))) return false;
     for (size_t i = 0; i < json_object_array_length(arr); i++) {
         json_object *e = json_object_array_get_idx(arr, i);
-        if (!SHAPE(e, "source", "title", "text", "noteId", "resourceId") ||
+        if (!SHAPE(e, "source", "title", "text", "noteId", "resourceId", "dependencyId", "locator") ||
             !str(field(e, "source"), 1, 64) || !str(field(e, "title"), 1, 640) || !str(field(e, "text"), 1, 4800) ||
             (field(e, "noteId") && !guid(str(field(e, "noteId"), 36, 36))) ||
             (field(e, "resourceId") && !guid(str(field(e, "resourceId"), 36, 36)))) return false;
+        /* Optional Library-only provenance. It is never inference input. */
+        json_object *dep = NULL, *locator = NULL;
+        bool has_dep = json_object_object_get_ex(e, "dependencyId", &dep);
+        bool has_locator = json_object_object_get_ex(e, "locator", &locator);
+        if (has_dep || has_locator) {
+            const char *resource = str(field(e, "resourceId"), 36, 36);
+            if (strcmp(provider->id, "library") || !has_dep || !has_locator ||
+                !guid(str(dep, 36, 36)) || !str(locator, 1, 1024) ||
+                !guid(resource) || field(e, "noteId")) return false;
+            json_object *ids = field(field(invocation, "scope"), "resourceIds");
+            bool selected = false;
+            for (size_t j = 0; ids && j < json_object_array_length(ids); j++) {
+                const char *id = str(json_object_array_get_idx(ids, j), 36, 36);
+                if (id && !strcmp(resource, id)) selected = true;
+            }
+            if (!selected) return false;
+        }
     }
     return true;
 }
@@ -977,7 +994,7 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
         const provider_kind *provider = kind(str(field(s, "provider"), 1, 32));
         int64_t retrieval_start = em_now();
         results[i] = retrieve(provider, s, query, sse, retrieval_deadline);
-        bool valid = valid_result(results[i]);
+        bool valid = valid_result(results[i], provider, s);
         em_phase phase = provider == &kinds[0] ? EM_NOTE : provider == &kinds[1] ? EM_LIBRARY : EM_CORE;
         em_elapsed(EM_RETRIEVAL, phase, !valid ? (http_sse2uuid(sse) == -1 ? EM_CANCELLED :
             now_ms() >= retrieval_deadline ? EM_TIMEOUT : EM_FAILED) :
@@ -1012,6 +1029,8 @@ static char *execution_prepare_internal(const char *body, size_t length, http_ss
         json_object_object_add(cite, "name", json_object_get(field(e, "title")));
         if (field(e, "noteId")) json_object_object_add(cite, "noteId", json_object_get(field(e, "noteId")));
         if (field(e, "resourceId")) json_object_object_add(cite, "resourceId", json_object_get(field(e, "resourceId")));
+        if (field(e, "dependencyId")) json_object_object_add(cite, "dependencyId", json_object_get(field(e, "dependencyId")));
+        if (field(e, "locator")) json_object_object_add(cite, "locator", json_object_get(field(e, "locator")));
         json_object_array_add(citations, cite);
     }
     if (omitted) complete = false;
